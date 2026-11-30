@@ -299,7 +299,7 @@ func finishLine(l *line) {
 			l.starts = append(l.starts, s.box.X)
 		}
 		start := text.Len()
-		if j > 0 && gap > math.Max(1, s.size*.15) && !strings.HasSuffix(text.String(), " ") && !strings.HasPrefix(t, " ") {
+		if j > 0 && (gap > math.Max(1, s.size*.15) || ocrWordBreak(l.spans[j-1], s)) && !strings.HasSuffix(text.String(), " ") && !strings.HasPrefix(t, " ") {
 			text.WriteByte(' ')
 		}
 		text.WriteString(t)

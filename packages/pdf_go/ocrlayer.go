@@ -1,8 +1,10 @@
 package pdfextractor
 
 import (
+	"cmp"
 	_ "embed"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -71,8 +73,9 @@ var ocrConfusable = func() map[string]bool {
 //
 //go:embed data/ocr-words.txt
 var ocrWordsData string
+var ocrWordList = sync.OnceValue(func() []string { return strings.Fields(ocrWordsData) })
 var ocrWordRank = sync.OnceValue(func() map[string]int {
-	words := strings.Fields(ocrWordsData)
+	words := ocrWordList()
 	rank := make(map[string]int, len(words))
 	for i, w := range words {
 		rank[w] = i
@@ -86,6 +89,14 @@ var ocrWordRank = sync.OnceValue(func() map[string]int {
 var ocrAbbreviations = map[string]string{
 	"uls": "u/s", "Uls": "U/s", "rlw": "r/w", "Mis": "M/s", "MIS": "M/S",
 	"Addi": "Addl", "JJ.J": "JJ.]", "J.J": "J.]",
+}
+
+// The "I" of "A.I.R." and "I.P.C." is read as l, T, J, 1 or L, and "IPC" often
+// as "!PC" or "/PC". None of these forms is a word.
+var ocrCitations = map[string]string{
+	"A.LR": "A.I.R", "A.l.R": "A.I.R", "A.T.R": "A.I.R", "A.J.R": "A.I.R", "AlR": "AIR",
+	"l.P.C": "I.P.C", "J.P.C": "I.P.C", "1.P.C": "I.P.C", "T.P.C": "I.P.C", "LP.C": "I.P.C",
+	"lPC": "IPC", "TPC": "IPC",
 }
 
 // Joined words such as "forthe" are split before "the" after these words.
@@ -112,6 +123,10 @@ const (
 type ocrWord struct {
 	field int // index of the word in the fields of all spans
 	page  int
+	// Where the word sits, to find its neighbors on the page. The content
+	// order of a layer is not always the reading order ("1 SCC 205" with the
+	// "1" listed elsewhere).
+	x, baseline, size float64
 }
 
 func fixOCRLayer(pages []*pageContent) {
@@ -140,6 +155,8 @@ func fixOCRLayer(pages []*pageContent) {
 		if !pc.scanned {
 			continue
 		}
+		dropMarginMisreads(pc)
+		joinOCRStrokes(pc)
 		dropOCRSpecks(pc, ocrGlued(pc.spans))
 		glued := ocrGlued(pc.spans)
 		for j := range pc.spans {
@@ -175,7 +192,7 @@ func fixOCRLayer(pages []*pageContent) {
 				}
 				if ocrBroken(suf) {
 					heads[strings.ToLower(core)] = true
-					words = append(words, ocrWord{lo + k, p})
+					words = append(words, ocrWord{lo + k, p, s.box.X + float64(k)*1e-3, spanBaseline(*s), s.size})
 					continue
 				}
 				if k == 0 && glued[j] || lo+k == sf.hi-1 && w != "" {
@@ -189,7 +206,7 @@ func fixOCRLayer(pages []*pageContent) {
 				if len(core) > 1 && !strings.ContainsAny(core, "abcdefghijklmnopqrstuvwxyz") {
 					f.upper[lower]++
 				}
-				words = append(words, ocrWord{lo + k, p})
+				words = append(words, ocrWord{lo + k, p, s.box.X + float64(k)*1e-3, spanBaseline(*s), s.size})
 			}
 			spans = append(spans, sf)
 		}
@@ -213,16 +230,20 @@ func fixOCRLayer(pages []*pageContent) {
 			i++
 		}
 	}
-	for i, w := range words {
-		if fields[w.field] == "" {
-			continue
+	live := words[:0]
+	for _, w := range words {
+		if fields[w.field] != "" {
+			live = append(live, w)
 		}
+	}
+	for _, n := range ocrNeighbors(live) {
+		w := live[n.i]
 		var prev, next string
-		if i > 0 && words[i-1].page == w.page {
-			prev = fields[words[i-1].field]
+		if n.prev >= 0 {
+			prev = fields[live[n.prev].field]
 		}
-		if i+1 < len(words) && words[i+1].page == w.page {
-			next = fields[words[i+1].field]
+		if n.next >= 0 {
+			next = fields[live[n.next].field]
 		}
 		fields[w.field] = f.fixWord(fields[w.field], prev, next)
 	}
@@ -231,6 +252,48 @@ func fixOCRLayer(pages []*pageContent) {
 			sf.s.text = strings.Join(fields[sf.lo:sf.hi], " ")
 		}
 	}
+}
+
+// ocrNeighbor is word i (an index into the words) with the words before and
+// after it in reading order on its page, or -1.
+type ocrNeighbor struct{ i, prev, next int }
+
+// ocrNeighbors finds each word's neighbors by position: words are grouped into
+// lines by baseline, as layout does, and ordered left to right in a line.
+func ocrNeighbors(words []ocrWord) []ocrNeighbor {
+	out := make([]ocrNeighbor, len(words))
+	for lo := 0; lo < len(words); {
+		hi := lo
+		for hi < len(words) && words[hi].page == words[lo].page {
+			hi++
+		}
+		order := make([]int, hi-lo)
+		for k := range order {
+			order[k] = lo + k
+		}
+		slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(words[a].baseline, words[b].baseline) })
+		// Group into lines, then sort each line by x.
+		for start := 0; start < len(order); {
+			end, first := start+1, words[order[start]]
+			for end < len(order) && math.Abs(words[order[end]].baseline-words[order[end-1]].baseline) < math.Max(.6, math.Min(first.size, words[order[end]].size)*.25) {
+				end++
+			}
+			slices.SortStableFunc(order[start:end], func(a, b int) int { return cmp.Compare(words[a].x, words[b].x) })
+			start = end
+		}
+		for k, i := range order {
+			n := ocrNeighbor{i: i, prev: -1, next: -1}
+			if k > 0 {
+				n.prev = order[k-1]
+			}
+			if k+1 < len(order) {
+				n.next = order[k+1]
+			}
+			out[i] = n
+		}
+		lo = hi
+	}
+	return out
 }
 
 // ocrSameText reports whether fields joined by spaces spell text, without
@@ -363,6 +426,12 @@ func (f *ocrFixer) fixWord(w, prev, next string) string {
 	if ocrBroken(suf) {
 		return pre + core + suf
 	}
+	if a, ok := ocrCitations[core]; ok {
+		return pre + a + suf
+	}
+	if core == "PC" && (strings.HasSuffix(pre, "!") || strings.HasSuffix(pre, "/")) {
+		return pre[:len(pre)-1] + "IPC" + suf
+	}
 	// "J.J." is a person's initials, not a misread bench line.
 	if a, ok := ocrAbbreviations[core]; ok && !(strings.Contains(core, ".") && strings.HasPrefix(suf, ".")) {
 		return pre + a + suf
@@ -380,7 +449,10 @@ func (f *ocrFixer) fixWord(w, prev, next string) string {
 		case core != "i" && strings.HasSuffix(pre, "(") && strings.HasPrefix(suf, ")"):
 			return pre + "1" + suf
 		// "(1961) I SCR 1", "No. I", "PW l", "April I, 1958".
-		case pre == "" && (strings.EqualFold(after, "SCR") || strings.EqualFold(after, "SCC")):
+		case pre == "" && ocrReporters[ocrNorm(next)]:
+			return "1" + suf
+		// "[1978] I S.C.C. 622": the volume after a bracketed year.
+		case pre == "" && ocrYear(before) && (strings.HasSuffix(prev, ")") || strings.HasSuffix(prev, "]")):
 			return "1" + suf
 		case pre == "" && ocrBeforeNumber[strings.ToLower(before)]:
 			return "1" + suf
@@ -532,6 +604,12 @@ func (f *ocrFixer) replacement(w string) string {
 	}
 	if b == "" {
 		b = f.listed(w)
+	}
+	if b == "" {
+		b = f.spelling(w)
+	}
+	if b == "" {
+		b = f.twoListed(w)
 	}
 	f.best[w] = b
 	return b
@@ -817,7 +895,8 @@ func matchCase(orig, word string) string {
 }
 
 func ocrLetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
-func ocrAlnum(c byte) bool  { return ocrLetter(c) || c >= '0' && c <= '9' }
+func ocrDigit(c byte) bool  { return c >= '0' && c <= '9' }
+func ocrAlnum(c byte) bool  { return ocrLetter(c) || ocrDigit(c) }
 func ocrDigits(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
@@ -825,4 +904,139 @@ func ocrDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// ocrReporters are law reports whose volume number follows a year: "(1961) 1 SCR 631".
+var ocrReporters = map[string]bool{"scr": true, "scc": true, "scj": true, "elt": true, "kb": true, "qb": true, "wlr": true, "scale": true}
+
+// ocrYear reports whether a core is a four-digit year.
+func ocrYear(s string) bool {
+	return len(s) == 4 && (s[0] == '1' || s[0] == '2') && ocrDigits(s)
+}
+
+// ocrNorm lower-cases a word and drops everything but letters and digits.
+func ocrNorm(w string) string {
+	var b []byte
+	for i := 0; i < len(w); i++ {
+		if c := w[i]; ocrAlnum(c) {
+			b = append(b, c|0x20)
+		}
+	}
+	return string(b)
+}
+
+// ocrWordBreak reports whether two neighbouring invisible spans are separate
+// words although they touch or overlap. The OCR boxes of "125/-" and "per"
+// overlap by a pixel, so the gap test alone glues them. A span that ends in
+// punctuation other than an opening bracket or quote cannot be the first
+// piece of a word (glued pieces are cut at letters, see ocrGlued).
+func ocrWordBreak(a, b span) bool {
+	if a.graphics == nil || b.graphics == nil || a.graphics.mode != 3 || b.graphics.mode != 3 || a.text == "" || b.text == "" {
+		return false
+	}
+	last := a.text[len(a.text)-1]
+	if last == ' ' || ocrAlnum(last) || strings.IndexByte("([{\"'`“‘", last) >= 0 || last >= 0x80 {
+		return false
+	}
+	return b.box.X-a.box.X-a.box.W > -a.size*.5
+}
+
+// dropMarginMisreads removes the misread ones among the line letters of law
+// reports. The margin letters A-H sit in one column; the scanner often reads
+// one as "I", "8", "0", "o" or a dot. A short invisible span in that column,
+// with a visible gap before the text of its line, is such a misread, not a
+// word. The letters themselves stay: cleanMargins and splitMargins know them.
+func dropMarginMisreads(pc *pageContent) {
+	var xs []float64
+	for _, s := range pc.spans {
+		if ocrMarginLetter(s) {
+			xs = append(xs, s.box.X)
+		}
+	}
+	if len(xs) < 3 {
+		return
+	}
+	sort.Float64s(xs)
+	column := xs[len(xs)/2]
+	kept := pc.spans[:0]
+	for j, s := range pc.spans {
+		t := strings.TrimSpace(s.text)
+		if s.graphics.mode == 3 && len(t) == 1 && !ocrMarginLetter(s) && math.Abs(s.box.X-column) < s.size*.8 && ocrAlone(pc.spans, j) {
+			continue
+		}
+		kept = append(kept, s)
+	}
+	pc.spans = kept
+}
+
+// ocrMarginLetter reports whether s is one capital A-H, a line letter.
+func ocrMarginLetter(s span) bool {
+	t := strings.TrimSpace(s.text)
+	return s.graphics.mode == 3 && len(t) == 1 && t[0] >= 'A' && t[0] <= 'H' && strings.HasSuffix(s.text, " ")
+}
+
+// ocrAlone reports whether the next invisible span on span j's line starts
+// at least a text size after it ends, or there is none.
+func ocrAlone(spans []span, j int) bool {
+	a := &spans[j]
+	end := a.box.X + a.box.W
+	for k := range spans {
+		b := &spans[k]
+		if k != j && b.graphics.mode == 3 && math.Abs(b.baseline-a.baseline) < a.size*.3 && b.box.X > a.box.X && b.box.X-end < a.size {
+			return false
+		}
+	}
+	return true
+}
+
+// joinOCRStrokes repairs numbers that the OCR cut into two words. A first
+// digit read as a stroke ("I 951" for "1951") touches the next span, which a
+// real word never does. A year is split after its century ("20 16"); the gap
+// there is as wide as a word space, so only the digits tell. Before letters a
+// stray stroke ("I he" for "the") is left alone: gluing or dropping it both
+// measured worse.
+func joinOCRStrokes(pc *pageContent) {
+	drop := map[int]bool{}
+	// Backwards, so a stroke is joined to its digits before the century in
+	// front of them looks at them ("20", "I", "0." is 2010).
+	for j := len(pc.spans) - 1; j >= 0; j-- {
+		a := &pc.spans[j]
+		t := strings.TrimSpace(a.text)
+		if a.graphics.mode != 3 || !strings.HasSuffix(a.text, " ") {
+			continue
+		}
+		stroke := len(t) == 1 && strings.IndexByte("Iil1|", t[0]) >= 0
+		century := t == "19" || t == "20"
+		if !stroke && !century {
+			continue
+		}
+		end := a.box.X + a.box.W
+		for k := range pc.spans {
+			b := &pc.spans[k]
+			gap := b.box.X - end
+			if k == j || b.graphics.mode != 3 || math.Abs(b.baseline-a.baseline) > a.size*.3 || b.box.X <= a.box.X || gap > a.size*.4 || gap < -a.size*.5 {
+				continue
+			}
+			switch {
+			case stroke && gap <= a.size*.12 && ocrDigit(b.text[0]):
+				b.text = "1" + b.text
+				drop[j] = true
+				k = len(pc.spans)
+			case century && len(b.text) >= 2 && ocrDigit(b.text[0]) && ocrDigit(b.text[1]) && (len(b.text) == 2 || !ocrDigit(b.text[2])):
+				b.text = t + b.text
+				drop[j] = true
+				k = len(pc.spans)
+			}
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	kept := pc.spans[:0]
+	for j, s := range pc.spans {
+		if !drop[j] {
+			kept = append(kept, s)
+		}
+	}
+	pc.spans = kept
 }

@@ -136,3 +136,111 @@ func TestOCRLayerOnlyTouchesInvisibleTextOnScans(t *testing.T) {
 		}
 	}
 }
+
+func TestOCRLayerNoise(t *testing.T) {
+	// Line letters A-H down the margin; the scanner read "C" as "8".
+	pc := &pageContent{page: Page{Width: 400, Height: 600}, scanned: true}
+	add := func(text string, x, y, w float64) {
+		pc.spans = append(pc.spans, span{text: text, size: 10, baseline: y, box: Rect{X: x, Y: y - 8, W: w, H: 10}, graphics: &graphics{mode: 3}})
+	}
+	for i, letter := range []string{"A ", "B ", "8 ", "D ", "E "} {
+		add(letter, 40, float64(100+20*i), 8)
+	}
+	add("hello ", 100, 100, 30)
+	// "I" is a cut-off first digit of "951"; "20" and "16" are one year.
+	add("of ", 100, 200, 14)
+	add("I ", 115, 200, 5)
+	add("951 ", 119.5, 200, 15)
+	add("in ", 100, 220, 10)
+	add("20 ", 112, 220, 13)
+	add("16 ", 128, 220, 13)
+	// Alone in the column but next to text: a word, kept.
+	add("8 ", 100, 240, 6)
+	add("apples ", 108, 240, 30)
+	joinOCRStrokes(pc)
+	dropMarginMisreads(pc)
+	if got, want := ocrTexts(pc), "A|B|D|E|hello|of|1951|in|2016|8|apples"; got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestOCRWordBreak(t *testing.T) {
+	mk := func(text string, x float64) span {
+		return span{text: text, size: 10, box: Rect{X: x, W: 20}, graphics: &graphics{mode: 3}}
+	}
+	if !ocrWordBreak(mk("125/-", 0), mk("per ", 19)) {
+		t.Error("punctuation then an overlapping word should break")
+	}
+	if ocrWordBreak(mk("Indi", 0), mk("a ", 20)) {
+		t.Error("pieces of one word must not break")
+	}
+}
+
+// A garbled word is repaired from the embedded word list only when it also
+// spells oddly. "kamptee" and "reiterates" are fine in shape and stay, and a
+// garble the document keeps repeating is trusted.
+func TestOCRLayerSpelling(t *testing.T) {
+	var words []string
+	for range 8 {
+		words = append(words, "the ")
+	}
+	words = append(words,
+		"govlrnment ", "c1vit ", "irnprisonn1ent ", "kamptee ", "reiterates ", "tlxj ", "uthonty ", "uthonty ",
+	)
+	for len(words)%8 != 0 {
+		words = append(words, "the ")
+	}
+	pc := ocrTestPage(words...)
+	fixOCRLayer([]*pageContent{pc})
+	got := ocrTexts(pc)
+	want := "government|civil|imprisonment|kamptee|reiterates|tlxj|uthonty|uthonty"
+	if !strings.Contains(got, want) {
+		t.Fatalf("got  %s\nwant ...%s...", got, want)
+	}
+}
+
+// The words next to a word are the ones beside it on the line, not the ones
+// before it in the content stream: here the "1" is listed after "702".
+func TestOCRLayerUsesPositionForNeighbors(t *testing.T) {
+	var words []string
+	for range 8 {
+		words = append(words, "the ")
+	}
+	first := len(words)
+	words = append(words, "Ltd., ", "sec ", "702 ", "1 ", "(1961) ", "I ", "S.C.R. ", "631 ")
+	pc := ocrTestPage(words...)
+	// Content order is Ltd., sec, 702, 1 but on the line "1" sits before "sec".
+	pc.spans[first+3].box.X = pc.spans[first+1].box.X - 5
+	fixOCRLayer([]*pageContent{pc})
+	if got, want := ocrTexts(pc), "Ltd.,|SCC|702|1|(1961)|1|S.C.R.|631"; !strings.HasSuffix(got, want) {
+		t.Fatalf("got  %s\nwant ...%s", got, want)
+	}
+}
+
+// "[1978] l" is volume 1: a bracketed year stands before it.
+func TestOCRLayerVolumeAfterYear(t *testing.T) {
+	var words []string
+	for range 8 {
+		words = append(words, "the ")
+	}
+	words = append(words, "[1978] ", "l ", "foo ", "bar ", "held ", "l ", "bar ", "baz ")
+	pc := ocrTestPage(words...)
+	fixOCRLayer([]*pageContent{pc})
+	if got, want := ocrTexts(pc), "[1978]|1|foo|bar|held|l|bar|baz"; !strings.HasSuffix(got, want) {
+		t.Fatalf("got  %s\nwant ...%s", got, want)
+	}
+}
+
+// Citations lose the "I" of "A.I.R." and "IPC" to look-alike marks.
+func TestOCRLayerCitations(t *testing.T) {
+	words := strings.Fields(strings.Repeat("the court was for of India ", 2))
+	for i := range words {
+		words[i] += " "
+	}
+	words = append(words, "A.LR. ", "(A.l.R. ", "!PC, ", "/PC ", "lPC. ", "PC ")
+	pc := ocrTestPage(words...)
+	fixOCRLayer([]*pageContent{pc})
+	if got, want := ocrTexts(pc), "A.I.R.|(A.I.R.|IPC,|IPC|IPC.|PC"; !strings.HasSuffix(got, want) {
+		t.Fatalf("got  %s\nwant ...%s", got, want)
+	}
+}

@@ -42,3 +42,12 @@ of the development-half reference transcriptions (the same PDFs as above) that
 appears in at least 2 of those PDFs. A word's line number is its rank. Words
 seen in only one PDF were left out: they include names and misprints, and
 keeping them (18,363 words, 171 KB) improved the held-out half only slightly.
+
+## OCR letter trigrams
+
+`ocr-trigrams.txt` (4,408 trigrams, 17,632 bytes) is used by `ocrspell.go`. A
+trigram is three consecutive letters of a lower-case alphabetic word padded
+with `_` at both ends (`_th`, `the`, `he_`). The file lists every trigram that
+occurs at least 5 times in the development-half reference transcriptions (the
+same PDFs as above), one per line. A rare word holding a trigram that is not
+listed (`govlrnment`: `ovl`, `vlr`) looks garbled.

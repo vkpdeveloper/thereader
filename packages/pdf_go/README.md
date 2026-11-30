@@ -154,29 +154,44 @@ never changed.
   ("tl1e", "cou11"). A word used at most twice that the document cannot vouch
   for becomes the far more common listed word one confusion away
   ("evidcnce"). Punctuation and capitalization are kept.
+- **Garbled words:** a rare, unlisted word that also spells oddly (it holds a
+  letter trigram the reports never use, or a digit inside letters: "govlrnment",
+  "c1vit") becomes the most common listed word within two edits (one edit for
+  4-letter words), or the listed word two OCR confusions away
+  ("irnprisonn1ent"), unless a runner-up is nearly as common. A word used more
+  than once in the document, or one that spells normally (a name, an
+  inflection the list lacks), is left alone.
 - **Word lists:** `data/ocr-words.txt` (8,360 words, 69 KB, most frequent
   first) holds the common words of these law reports. Only unlisted words get
   the one-letter, two-confusion and word-list corrections.
   `data/ocr-confusable-words.txt` (521 words, 2.5 KB) lists real words one
   confusion away from another real word ("bill" and "hill"); the confusion
-  rule never rewrites them.
+  rule never rewrites them. `data/ocr-trigrams.txt` (4,408 trigrams, 17 KB)
+  tells an oddly spelled word from a rare real one.
 - **Split and joined words:** glued words split ("ofthe", "of2016", "ands." to
   "and s."), and two pieces join when the document knows the whole word much
   better ("govern ment").
-- **Small rules:** "\Vas" becomes "Was"; "(I)", "I SCR", "No. I" and
-  "April I, 1958" get the digit 1; "sec" between numbers is "SCC"; common
-  misread abbreviations are fixed ("uls" to "u/s", "Mis." to "M/s."). A middle
+- **Small rules:** "\Vas" becomes "Was"; "(I)", "I SCR", "No. I",
+  "April I, 1958" and the volume in "[1978] I S.C.C." get the digit 1; "sec"
+  between numbers is "SCC" (neighbors are the words beside a word on its line,
+  not the ones before it in the content stream); common
+  misread abbreviations are fixed ("uls" to "u/s", "Mis." to "M/s."); the "I"
+  of "A.I.R." and "IPC" read as "A.LR.", "!PC" or "lPC" comes back. A middle
   dot ending a line is the hyphen old OCR misread ("appli·"), unless the word
   is complete and does not continue on the next line; elsewhere it is dropped.
+- **Layer noise:** the misread ones among the margin line letters A-H ("8",
+  "0", "I", "o") are dropped; a digit cut off as a stroke ("I 951") or a year
+  split after its century ("20 16") is joined; words whose boxes touch after
+  punctuation ("125/-" and "per") keep their space.
 
 On 2,999 scanned law-report pages (1,000 PDFs, 1950-2016) scored against a
-page-by-page reference transcription, the pass moves word F1 from 96.05 to
-96.97, WER from 4.77 to 3.73 and WER with case and punctuation from 6.98 to
-5.70. Rules, thresholds and the word list were built on half of the PDFs; on
-the other half F1 goes from 96.13 to 97.01 and WER from 4.66 to 3.65. Against
-the previous version of the pass, about 3,400 edits fixed a word and 350
-broke one. The pass costs about 8% of extraction CPU time on whole scanned
-volumes.
+page-by-page reference transcription, extraction scores WER 3.27, WER with
+case and punctuation 5.27 and word F1 97.25 (pdftotext: 5.54, 9.52, 96.14;
+Tesseract re-reading the images: 2.82, 5.70, 98.25). Rules, thresholds and the
+data files were built on half of the PDFs; on the other half WER is 3.21. Most
+remaining errors are misread names, numbers and fragments that the text layer
+alone cannot recover. Scanned pages are cheap to parse, so the pass is a
+large share of their extraction time: about a quarter on these files.
 
 ## Coverage boundaries
 
