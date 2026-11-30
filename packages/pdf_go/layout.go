@@ -118,42 +118,58 @@ func makeLines(spans []span) []*line {
 		target.size = math.Max(target.size, s.size)
 		target.spans = append(target.spans, s)
 	}
+	weight := make([]float64, len(lines))
+	for i, l := range lines {
+		weight[i] = settleLine(l)
+	}
 	// Attach smaller raised/lowered glyphs to the nearby baseline. Coordinates
 	// remain intact so visual math can retain both scripts at the same x position.
+	// A host's box grows as it adopts, so a line is revisited until nothing more
+	// attaches: a multi-digit marker then attaches whatever its glyph order.
 	for i, l := range lines {
-		kept := l.spans[:0]
-		for _, s := range l.spans {
-			var host *line
-			best := math.Inf(1)
-			accent := s.script == "" && strings.TrimFunc(s.text, func(r rune) bool { return unicode.IsMark(r) || unicode.IsSpace(r) }) == ""
-			for j := max(0, i-4); j < min(len(lines), i+5); j++ {
-				h := lines[j]
-				dy := spanBaseline(s) - h.baseline
-				if i == j || (!accent && h.size < s.size*1.18) || math.Abs(dy) > h.size*.72 || math.Abs(dy) < h.size*.12 {
-					continue
+		for attached := true; attached; {
+			attached = false
+			kept := l.spans[:0]
+			for _, s := range l.spans {
+				var host *line
+				best := math.Inf(1)
+				accent := s.script == "" && strings.TrimFunc(s.text, func(r rune) bool { return unicode.IsMark(r) || unicode.IsSpace(r) }) == ""
+				for j := max(0, i-4); j < min(len(lines), i+5); j++ {
+					h := lines[j]
+					dy := spanBaseline(s) - h.baseline
+					if i == j || (!accent && h.size < s.size*1.18) || math.Abs(dy) > h.size*.72 || math.Abs(dy) < h.size*.12 {
+						continue
+					}
+					// A script carries far less text than the line it decorates.
+					// A lone oversized glyph (an OCR speck, a drop cap) must not
+					// adopt a neighbouring line of ordinary text as its scripts.
+					if !accent && weight[j] <= weight[i] {
+						continue
+					}
+					dx := math.Max(h.box.X-s.box.X-s.box.W, s.box.X-h.box.X-h.box.W)
+					if dx > h.size*.6 {
+						continue
+					}
+					score := math.Abs(dy) + math.Max(0, dx)
+					if score < best {
+						host = h
+						best = score
+					}
 				}
-				dx := math.Max(h.box.X-s.box.X-s.box.W, s.box.X-h.box.X-h.box.W)
-				if dx > h.size*.6 {
-					continue
-				}
-				score := math.Abs(dy) + math.Max(0, dx)
-				if score < best {
-					host = h
-					best = score
+				if host != nil {
+					s.script = "sup"
+					if spanBaseline(s) > host.baseline {
+						s.script = "sub"
+					}
+					host.spans = append(host.spans, s)
+					host.box = union(host.box, s.box)
+					attached = true
+				} else {
+					kept = append(kept, s)
 				}
 			}
-			if host != nil {
-				s.script = "sup"
-				if spanBaseline(s) > host.baseline {
-					s.script = "sub"
-				}
-				host.spans = append(host.spans, s)
-				host.box = union(host.box, s.box)
-			} else {
-				kept = append(kept, s)
-			}
+			l.spans = kept
 		}
-		l.spans = kept
 	}
 	out := make([]*line, 0, len(lines))
 	for _, l := range lines {
@@ -170,6 +186,40 @@ func makeLines(spans []span) []*line {
 	})
 	return out
 }
+
+// settleLine gives a freshly grouped line the size and baseline of its
+// dominant text (the size carrying the most characters) rather than its largest
+// span, so one stray oversized glyph cannot redefine a line of body text. It
+// returns the line's weight: its characters, each counted by its size.
+func settleLine(l *line) float64 {
+	weights := map[float64]int{}
+	total := 0.0
+	for _, s := range l.spans {
+		n := utf8.RuneCountInString(strings.TrimSpace(s.text))
+		weights[math.Round(s.size*10)/10] += n
+		total += float64(n) * s.size
+	}
+	best := -1
+	for size, weight := range weights {
+		if weight > best || weight == best && size > l.size {
+			l.size = size
+			best = weight
+		}
+	}
+	class := l.size
+	l.size = 0
+	sum, n := 0.0, 0
+	for _, s := range l.spans {
+		if math.Round(s.size*10)/10 == class {
+			l.size = math.Max(l.size, s.size)
+			sum += spanBaseline(s)
+			n++
+		}
+	}
+	l.baseline = sum / float64(n)
+	return total
+}
+
 func finishLine(l *line) {
 	sort.SliceStable(l.spans, func(i, j int) bool { return l.spans[i].box.X < l.spans[j].box.X })
 	var text, cell strings.Builder
@@ -237,11 +287,23 @@ func finishLine(l *line) {
 }
 
 func (p *pdf) layout(pc *pageContent, bodySize float64) []Block {
-	lines := makeLines(pc.spans)
-	algorithms := algorithmBlocks(lines, pc.rules, bodySize)
+	bodySpans, marginSpans := splitMargins(pc.spans, pc.page.Width)
+	lines := makeLines(bodySpans)
+	// A frame drawn on or beyond the page edge (common around scanned pages)
+	// encloses everything, so it cannot delimit a table or algorithm.
+	var rules []ruling
+	for _, r := range pc.rules {
+		vertical := math.Abs(r.x1-r.x2) < 1
+		horizontal := math.Abs(r.y1-r.y2) < 1
+		outside := func(v, limit float64) bool { return v <= 1 || v >= limit-1 }
+		if !(horizontal && outside(r.y1, pc.page.Height)) && !(vertical && outside(r.x1, pc.page.Width)) {
+			rules = append(rules, r)
+		}
+	}
+	algorithms := algorithmBlocks(lines, rules, bodySize)
 	mathBlocks := p.mathBlocks(pc, lines)
 	p.vectorAsset(pc, mathBlocks, lines)
-	tables := detectTables(lines, pc.rules, bodySize)
+	tables := detectTables(lines, rules, bodySize)
 	// Rulings used by tables are represented by semantic rows; decorative paths
 	// and chart geometry on other pages remain SVG assets.
 
@@ -252,7 +314,8 @@ func (p *pdf) layout(pc *pageContent, bodySize float64) []Block {
 			remaining = append(remaining, l)
 		}
 	}
-	ordered := columnOrder(remaining, pc.page.Width)
+	// Margin text follows the body so it cannot interrupt a sentence.
+	ordered := append(columnOrder(remaining, pc.page.Width), makeLines(marginSpans)...)
 	words := pageWords(ordered)
 	for _, l := range ordered {
 		if l.math || strings.Contains(l.text, "�") {
@@ -464,6 +527,247 @@ func detectTables(lines []*line, rules []ruling, body float64) []Block {
 	return out
 }
 
+// splitMargins separates text printed outside the body column, such as the
+// line letters (A, B, C ...) and side notes of law reports, from the body.
+// Left in place, a margin item joins whichever body baseline it happens to
+// share and lands in the middle of a sentence, or even a hyphenated word.
+//
+// Around each text row, the body is the run of x positions covered by the
+// neighbouring rows; it ends at an (almost) empty vertical channel. The
+// channel is found locally because side notes often stop part way down the
+// page, below which the text uses the full width. Only narrow, light strips
+// beyond the channel count as margins, so a second text column is never
+// mistaken for one.
+//
+// This applies only to invisible OCR text over a scan. Digital pages put
+// hanging paragraph and footnote numbers in exactly the same place, and
+// there the strip is part of the text.
+func splitMargins(spans []span, width float64) (body, margin []span) {
+	if width <= 0 || width > 5000 || !ocrLayer(spans) {
+		return spans, nil
+	}
+	type run struct {
+		spans      []int
+		x0, x1, cx float64
+		chars      int
+	}
+	// Group words into rough baselines, then into runs without a visible gap.
+	var visible []int
+	var centers []float64
+	for i, s := range spans {
+		if strings.TrimSpace(s.text) != "" {
+			visible = append(visible, i)
+			centers = append(centers, s.box.X+s.box.W/2)
+		}
+	}
+	if len(visible) == 0 {
+		return spans, nil
+	}
+	sort.Float64s(centers)
+	middle := centers[len(centers)/2]
+	sort.SliceStable(visible, func(a, b int) bool { return spanBaseline(spans[visible[a]]) < spanBaseline(spans[visible[b]]) })
+	var rows [][]int
+	for k, i := range visible {
+		if k > 0 {
+			first := spans[rows[len(rows)-1][0]]
+			if math.Abs(spanBaseline(spans[i])-spanBaseline(first)) < math.Max(.6, math.Min(spans[i].size, first.size)*.25) {
+				rows[len(rows)-1] = append(rows[len(rows)-1], i)
+				continue
+			}
+		}
+		rows = append(rows, []int{i})
+	}
+	runs := make([][]run, len(rows))
+	for r, row := range rows {
+		sort.SliceStable(row, func(a, b int) bool { return spans[row[a]].box.X < spans[row[b]].box.X })
+		for k, i := range row {
+			s := spans[i]
+			if k > 0 {
+				last := &runs[r][len(runs[r])-1]
+				prev := spans[row[k-1]]
+				if s.box.X-prev.box.X-prev.box.W <= math.Max(1, math.Min(prev.size, s.size)*.25) {
+					last.spans = append(last.spans, i)
+					last.x1 = math.Max(last.x1, s.box.X+s.box.W)
+					last.chars += utf8.RuneCountInString(strings.TrimSpace(s.text))
+					continue
+				}
+			}
+			runs[r] = append(runs[r], run{spans: []int{i}, x0: s.box.X, x1: s.box.X + s.box.W, chars: utf8.RuneCountInString(strings.TrimSpace(s.text))})
+		}
+		for k := range runs[r] {
+			runs[r][k].cx = (runs[r][k].x0 + runs[r][k].x1) / 2
+		}
+	}
+	// Long lines of prose show where the printed text block starts and
+	// ends. A margin lies outside it, which a table column never does.
+	// Ordinary word spaces do not interrupt a line here.
+	var starts, ends []float64
+	for _, rs := range runs {
+		for k := 0; k < len(rs); {
+			end := k + 1
+			for end < len(rs) && rs[end].x0-rs[end-1].x1 < spans[rs[end].spans[0]].size {
+				end++
+			}
+			if rs[end-1].x1-rs[k].x0 > width*.4 {
+				starts = append(starts, rs[k].x0)
+				ends = append(ends, rs[end-1].x1)
+			}
+			k = end
+		}
+	}
+	if len(starts) == 0 {
+		return spans, nil
+	}
+	blockLeft, blockRight := median(starts), median(ends)
+	// Side notes are set in smaller type than the body text.
+	chars := map[float64]int{}
+	for _, i := range visible {
+		chars[math.Round(spans[i].size)] += utf8.RuneCountInString(spans[i].text)
+	}
+	bodySize, most := 0.0, 0
+	for size, c := range chars {
+		if c > most || c == most && size > bodySize {
+			bodySize, most = size, c
+		}
+	}
+	// Coverage in 2pt bins, counted once per row and accumulated over rows
+	// so the coverage of any window of rows is a subtraction. It is kept
+	// for all text and for text in body type.
+	const binWidth = 2.0
+	n := int(math.Ceil(width / binWidth))
+	bin := func(x float64) int { return min(n-1, max(0, int(x/binWidth))) }
+	var prefix [2][][]int
+	for t := range prefix {
+		prefix[t] = make([][]int, len(rows)+1)
+		prefix[t][0] = make([]int, n)
+		for r := range rows {
+			prefix[t][r+1] = append([]int(nil), prefix[t][r]...)
+			covered := make([]bool, n)
+			for _, u := range runs[r] {
+				for _, i := range u.spans {
+					if t == 1 && spans[i].size < bodySize*.85 {
+						continue
+					}
+					for x := bin(spans[i].box.X); x <= bin(spans[i].box.X+spans[i].box.W); x++ {
+						covered[x] = true
+					}
+				}
+			}
+			for x, c := range covered {
+				if c {
+					prefix[t][r+1][x]++
+				}
+			}
+		}
+	}
+	const reach = 6
+	marginal := make([]bool, len(spans))
+	head := true
+	found := false
+	for r := range rows {
+		a, b := max(0, r-reach), min(len(rows), r+reach+1)
+		coverage := func(x int) int { return prefix[0][b][x] - prefix[0][a][x] }
+		bodyCoverage := func(x int) int { return prefix[1][b][x] - prefix[1][a][x] }
+		// Grow the body outward from the page's median word until coverage
+		// nearly vanishes. A stray speck in the channel is tolerated. Past
+		// the text block, side notes may run right up against the line
+		// ends, so there a sparse strip of small type ends the body too.
+		left := bin(middle)
+		empty := (b - a) / 8
+		body := func(x int) bool {
+			if x >= bin(blockLeft) && x <= bin(blockRight) {
+				return coverage(x) > empty
+			}
+			return bodyCoverage(x) > empty || coverage(x) > max(empty, coverage(bin(middle))/2)
+		}
+		if coverage(left) <= empty {
+			continue
+		}
+		right := left
+		for left > 0 && body(left-1) {
+			left--
+		}
+		for right < n-1 && body(right+1) {
+			right++
+		}
+		lo, hi := float64(left)*binWidth, float64(right+1)*binWidth
+		if hi-lo < width*.45 {
+			continue
+		}
+		// A run is marginal when it lies beyond both the channel and the
+		// text block: a heading that starts left of the body stays whole.
+		side := func(u run) int {
+			switch {
+			case u.cx < lo && u.x1 < math.Min(lo, blockLeft)+binWidth*2:
+				return -1
+			case u.cx > hi && u.x0 > math.Max(hi, blockRight)-binWidth*2:
+				return 1
+			}
+			return 0
+		}
+		// A margin is a narrow strip carrying far less text than the body.
+		chars := [3]int{}
+		edge := [3]float64{lo, 0, hi}
+		for _, rs := range runs[a:b] {
+			for _, u := range rs {
+				k := side(u)
+				chars[k+1] += u.chars
+				edge[0] = math.Min(edge[0], u.x0)
+				edge[2] = math.Max(edge[2], u.x1)
+			}
+		}
+		keep := [3]bool{
+			chars[0] == 0 || lo-edge[0] > width*.22 || chars[0]*3 > chars[1],
+			true,
+			chars[2] == 0 || edge[2]-hi > width*.22 || chars[2]*3 > chars[1],
+		}
+		hasBody := false
+		for _, u := range runs[r] {
+			k := side(u)
+			hasBody = hasBody || k == 0
+			if !keep[k+1] {
+				for _, i := range u.spans {
+					marginal[i] = true
+					found = true
+				}
+			}
+		}
+		// The running head spans the page and carries the page number at
+		// the outer edge; that number is not margin text.
+		if head && hasBody {
+			head = false
+			for _, i := range rows[r] {
+				marginal[i] = false
+			}
+		}
+	}
+	if !found {
+		return spans, nil
+	}
+	for i, s := range spans {
+		if marginal[i] {
+			margin = append(margin, s)
+		} else {
+			body = append(body, s)
+		}
+	}
+	return body, margin
+}
+
+// ocrLayer reports whether most of the text is invisible (render mode 3 or
+// 7), the way OCR software places recognized words over a page image.
+func ocrLayer(spans []span) bool {
+	hidden, total := 0, 0
+	for _, s := range spans {
+		n := utf8.RuneCountInString(s.text)
+		total += n
+		if s.graphics != nil && s.graphics.mode%4 == 3 {
+			hidden += n
+		}
+	}
+	return total > 0 && hidden*2 > total
+}
+
 func columnOrder(lines []*line, width float64) []*line {
 	// A repeated wide gap inside many baselines is evidence of a column gutter.
 	// Full-width titles split the page into bands before left-to-right ordering.
@@ -505,40 +809,80 @@ func columnOrder(lines []*line, width float64) []*line {
 	}
 	sort.Float64s(candidates)
 	cut := candidates[len(candidates)/2]
-	var out, left, right []*line
-	flush := func() { out = append(out, left...); out = append(out, right...); left = nil; right = nil }
+	part := func(spans []span) *line {
+		n := &line{spans: spans, box: spans[0].box, baseline: spanBaseline(spans[0])}
+		for _, s := range spans[1:] {
+			n.box = union(n.box, s.box)
+		}
+		finishLine(n)
+		return n
+	}
+	type row struct {
+		whole       *line
+		left, right []span
+	}
+	var out []*line
+	var band []row
+	flush := func() {
+		// Cells of a table share baselines and are set with more space
+		// between rows than prose leading. Such a band reads row by row;
+		// anything else reads as left column, then right column.
+		paired := 0
+		var gaps, sizes []float64
+		for k, r := range band {
+			if len(r.left) > 0 && len(r.right) > 0 {
+				paired++
+			}
+			if k > 0 {
+				gaps = append(gaps, r.whole.baseline-band[k-1].whole.baseline)
+			}
+			sizes = append(sizes, r.whole.size)
+		}
+		if len(band) >= 2 && paired*3 >= len(band)*2 && median(gaps) >= median(sizes)*1.6 {
+			for _, r := range band {
+				out = append(out, r.whole)
+			}
+		} else {
+			for _, r := range band {
+				if len(r.left) > 0 {
+					out = append(out, part(r.left))
+				}
+			}
+			for _, r := range band {
+				if len(r.right) > 0 {
+					out = append(out, part(r.right))
+				}
+			}
+		}
+		band = nil
+	}
 	for _, l := range lines {
-		ls, rs := []span{}, []span{}
+		r := row{whole: l}
 		cross := false
+		leftEnd := math.Inf(-1)
+		rightStart := math.Inf(1)
 		for _, s := range l.spans {
 			if s.box.X < cut && s.box.X+s.box.W > cut {
 				cross = true
 			}
 			if s.box.X < cut {
-				ls = append(ls, s)
+				r.left = append(r.left, s)
+				leftEnd = math.Max(leftEnd, s.box.X+s.box.W)
 			} else {
-				rs = append(rs, s)
+				r.right = append(r.right, s)
+				rightStart = math.Min(rightStart, s.box.X)
 			}
+		}
+		// A word space that happens to fall on the cut is not a gutter.
+		if rightStart-leftEnd < width*.015 {
+			cross = true
 		}
 		if cross {
 			flush()
 			out = append(out, l)
 			continue
 		}
-		part := func(spans []span) *line {
-			n := &line{spans: spans, box: spans[0].box, baseline: spanBaseline(spans[0])}
-			for _, s := range spans[1:] {
-				n.box = union(n.box, s.box)
-			}
-			finishLine(n)
-			return n
-		}
-		if len(ls) > 0 {
-			left = append(left, part(ls))
-		}
-		if len(rs) > 0 {
-			right = append(right, part(rs))
-		}
+		band = append(band, r)
 	}
 	flush()
 	return out
