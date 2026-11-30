@@ -36,9 +36,8 @@ _ = epub
 
 Use `Options.Limits` to lower input, object, page, stream, operation, span, image or generated-asset
 limits. `KeepArtifacts` retains marked artifacts and repeated margin text.
-`NoImageAssets` is for callers that only need text: raster images are still
-decoded, so the same image blocks appear, but they get no asset and page scans
-are not re-encoded as PNG.
+`NoImageAssets` is for callers that only need text: raster images are checked
+but not decoded, so the same image blocks appear, but they get no asset.
 Independent calls are safe to run concurrently. A call does not retain the input
 after its returned document is released. JPEG assets may reference the input
 buffer, so treat the input as immutable while using the document.
@@ -80,7 +79,8 @@ go build -o /tmp/pdf ./cmd/pdf
 /tmp/pdf -repeat 6 -format json -out book.json book.pdf
 ```
 
-`-format text` sets `NoImageAssets`, since its output never references assets.
+`-format text` sets `NoImageAssets`, since its output never references assets,
+and skips blocks with no text (such as images).
 The CLI also raises the Go GC target (`GOGC=400`) unless `GOGC` is set, which
 suits one extraction per process.
 
@@ -146,23 +146,37 @@ never changed.
   in the side margins (margin letters A-H stay), oversized "l"/"I"/"1", and
   punctuation of abnormal size or made only of dots and tildes. Removing them
   also stops them from scrambling the reading order.
-- **Words:** a rare word (8 or fewer uses) becomes a common word from the same document when one
-  known OCR confusion ("rn"/"m", "b"/"h", "v"/"w", "l"/"t", "/"/"l", ...)
-  turns one into the other, and the common word is at least 3 times as frequent
-  (and occurs 3 or more times). Punctuation and capitalization are kept.
-  `data/ocr-confusable-words.txt` (520 words, 2.5 KB) lists real words that
-  are one confusion away from another real word ("bill" and "hill"), which are
-  never rewritten.
-- **Small rules:** glued words split ("ofthe", "of2016"), "\Vas" becomes "Was"
-  and sub-section numbers "(I)" become "(1)".
+- **Words:** a rare word (8 or fewer uses) is corrected from evidence in the
+  same document. It becomes a word at least 3 times as frequent (and used 3 or
+  more times) that one known OCR confusion ("rn"/"m", "b"/"h", "li"/"h",
+  "/"/"l", ...) turns it into; failing that, a word 5 times as frequent one
+  letter away; failing that, a word 10 times as frequent two confusions away
+  ("tl1e", "cou11"). A word used at most twice that the document cannot vouch
+  for becomes the far more common listed word one confusion away
+  ("evidcnce"). Punctuation and capitalization are kept.
+- **Word lists:** `data/ocr-words.txt` (8,360 words, 69 KB, most frequent
+  first) holds the common words of these law reports. Only unlisted words get
+  the one-letter, two-confusion and word-list corrections.
+  `data/ocr-confusable-words.txt` (521 words, 2.5 KB) lists real words one
+  confusion away from another real word ("bill" and "hill"); the confusion
+  rule never rewrites them.
+- **Split and joined words:** glued words split ("ofthe", "of2016", "ands." to
+  "and s."), and two pieces join when the document knows the whole word much
+  better ("govern ment").
+- **Small rules:** "\Vas" becomes "Was"; "(I)", "I SCR", "No. I" and
+  "April I, 1958" get the digit 1; "sec" between numbers is "SCC"; common
+  misread abbreviations are fixed ("uls" to "u/s", "Mis." to "M/s."). A middle
+  dot ending a line is the hyphen old OCR misread ("appli·"), unless the word
+  is complete and does not continue on the next line; elsewhere it is dropped.
 
 On 2,999 scanned law-report pages (1,000 PDFs, 1950-2016) scored against a
-page-by-page reference transcription, the pass moved word F1 from 95.87 to
-96.56, WER from 8.81 to 5.54 and WER with case and punctuation from 13.18 to
-9.66. Rules and thresholds were tuned on half of the PDFs; on the other half F1
-went from 95.95 to 96.62 and WER from 8.69 to 5.40. About 6,900 words were
-fixed and 170 broken. The pass costs about 5% of extraction CPU time on these
-files.
+page-by-page reference transcription, the pass moves word F1 from 96.05 to
+96.97, WER from 4.77 to 3.73 and WER with case and punctuation from 6.98 to
+5.70. Rules, thresholds and the word list were built on half of the PDFs; on
+the other half F1 goes from 96.13 to 97.01 and WER from 4.66 to 3.65. Against
+the previous version of the pass, about 3,400 edits fixed a word and 350
+broke one. The pass costs about 8% of extraction CPU time on whole scanned
+volumes.
 
 ## Coverage boundaries
 

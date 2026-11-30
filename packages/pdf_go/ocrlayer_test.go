@@ -45,6 +45,44 @@ func TestOCRLayerCorrections(t *testing.T) {
 	}
 }
 
+func TestOCRLayerRules(t *testing.T) {
+	var words []string
+	for range 12 {
+		words = append(words, "the ")
+	}
+	for range 5 {
+		words = append(words, "jurisdiction ")
+	}
+	for range 3 {
+		words = append(words, "government ")
+	}
+	// Each case is the words of one row (eight spans), and what they become.
+	cases := []struct{ in, want string }{
+		{"uls Mis. I SCR 3 sec 10 x", "u/s|M/s.|1|SCR|3|SCC|10|x"},
+		{"govern ment jurisdictiun evidcnce tbc the the the", "government||jurisdiction|evidence|the|the|the|the"},
+		{"the wide· the the the the the appli·", "the|wide|the|the|the|the|the|appli-"},
+		{"cation the the the the the the those·", "cation|the|the|the|the|the|the|those"},
+		{"used the the the the the the the", "used|the|the|the|the|the|the|the"},
+	}
+	for len(words)%8 != 0 {
+		words = append(words, "the ")
+	}
+	first := len(words)
+	var want []string
+	for _, c := range cases {
+		for _, w := range strings.Fields(c.in) {
+			words = append(words, w+" ")
+		}
+		want = append(want, c.want)
+	}
+	pc := ocrTestPage(words...)
+	fixOCRLayer([]*pageContent{pc})
+	pc.spans = pc.spans[first:]
+	if got := ocrTexts(pc); got != strings.Join(want, "|") {
+		t.Fatalf("got  %s\nwant %s", got, strings.Join(want, "|"))
+	}
+}
+
 // A PDF whose page shows a page-sized image and the text "the" five times
 // and the misread "tbe" once, drawn in the given text render mode.
 func ocrTestPDF(mode int, image bool) []byte {

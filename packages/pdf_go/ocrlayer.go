@@ -5,15 +5,18 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Scanned books often carry an invisible OCR text layer (render mode 3) from
 // old scanner software. It has systematic misreads ("tbe", "Conrt", "a11d")
-// and words read from dirt on the scan. fixOCRLayer repairs that layer using
-// evidence from the same document: a rare word becomes a much more frequent
-// word of the document when the two differ by one typical OCR confusion.
-// Only invisible text on pages painted with a page-sized image is touched, so
-// visible text and digitally made PDFs are never changed.
+// and words read from dirt on the scan. fixOCRLayer repairs that layer. Its
+// main evidence is the document itself: a rare word becomes a much more
+// frequent word of the document when the two differ by one typical OCR
+// confusion or by one letter. An embedded word list covers words the
+// document uses too rarely to vouch for. Only invisible text on pages painted
+// with a page-sized image is touched, so visible text and digitally made PDFs
+// are never changed.
 
 // ocrConfusions are (read, meant) shapes that scanner OCR mixes up. Each
 // candidate applies one of them at one position. The last row is punctuation
@@ -22,7 +25,7 @@ var ocrConfusions = [][2]string{
 	{"rn", "m"}, {"m", "rn"}, {"rn", "in"}, {"in", "m"}, {"m", "in"}, {"ni", "m"},
 	{"n1", "m"}, {"1n", "m"}, {"111", "m"}, {"nn", "rm"}, {"nn", "un"},
 	{"n", "u"}, {"u", "n"}, {"tt", "u"}, {"ii", "u"}, {"u", "ii"}, {"ll", "u"}, {"11", "u"},
-	{"11", "n"}, {"ri", "n"}, {"n", "h"}, {"h", "n"}, {"li", "h"}, {"h", "b"}, {"b", "h"},
+	{"11", "n"}, {"ri", "n"}, {"n", "h"}, {"h", "n"}, {"li", "h"}, {"il", "h"}, {"l1", "h"}, {"11", "h"}, {"h", "b"}, {"b", "h"},
 	{"cl", "d"}, {"rl", "d"}, {"vv", "w"}, {"v", "w"}, {"v", "y"}, {"y", "v"},
 	{"1", "l"}, {"l", "1"}, {"1", "i"}, {"i", "1"}, {"1", "t"}, {"1", "r"},
 	{"l", "i"}, {"i", "l"}, {"j", "i"}, {"i", "j"}, {"j", "l"}, {"l", "t"}, {"t", "l"},
@@ -31,6 +34,15 @@ var ocrConfusions = [][2]string{
 	{"t", "f"}, {"f", "t"}, {"r", "t"}, {"t", "r"},
 	{"/", "l"}, {"!", "l"}, {"!", "i"}, {"<l", "d"}, {";", "i"}, {":", "i"}, {"]", "l"}, {"·", ""}, {"•", ""},
 }
+
+// ocrConfusionsAt lists ocrConfusions by the first byte they replace, so a
+// candidate position only tries the shapes that can start there.
+var ocrConfusionsAt = func() (at [256][][2]string) {
+	for _, c := range ocrConfusions {
+		at[c[0][0]] = append(at[c[0][0]], c)
+	}
+	return at
+}()
 
 // ocrWilds mark a letter the OCR could not read ("th~", "wa•").
 var ocrWilds = []string{"~", "•"}
@@ -52,28 +64,79 @@ var ocrConfusable = func() map[string]bool {
 	return words
 }()
 
+// Common words of the scanned law reports, most frequent first. Only unlisted
+// words get the looser corrections (one letter, two confusions, or a listed
+// word with no document support). Loaded on first use so programs that never
+// see a scan do not pay for it.
+//
+//go:embed data/ocr-words.txt
+var ocrWordsData string
+var ocrWordRank = sync.OnceValue(func() map[string]int {
+	words := strings.Fields(ocrWordsData)
+	rank := make(map[string]int, len(words))
+	for i, w := range words {
+		rank[w] = i
+	}
+	return rank
+})
+
+// Legal abbreviations whose slash or bracket old OCR reads as a letter:
+// "u/s" (under section) as "uls", "M/s" (Messrs) as "Mis", "JJ.]" closing a
+// bench line as "JJ.J". None of the misread forms is a word.
+var ocrAbbreviations = map[string]string{
+	"uls": "u/s", "Uls": "U/s", "rlw": "r/w", "Mis": "M/s", "MIS": "M/S",
+	"Addi": "Addl", "JJ.J": "JJ.]", "J.J": "J.]",
+}
+
 // Joined words such as "forthe" are split before "the" after these words.
 var ocrJoinedBeforeThe = map[string]bool{"of": true, "in": true, "to": true, "for": true, "and": true, "that": true, "on": true, "by": true, "with": true, "from": true, "is": true, "at": true, "if": true}
+
+// A lone "1" is read as "I" or "l". These words come right before a number,
+// and so does a month when a year follows ("April I, 1958").
+var ocrBeforeNumber = map[string]bool{"no": true, "nos": true, "pw": true, "pws": true}
+var ocrMonths = map[string]bool{"january": true, "february": true, "march": true, "april": true, "may": true, "june": true, "july": true, "august": true, "september": true, "october": true, "november": true, "december": true}
 
 const (
 	ocrRareMax    = 8 // a word seen more often than this is trusted as read
 	ocrSupportMin = 3 // the replacement must occur at least this often
 	ocrSupportX   = 3 // and this many times more often than the original
+	// A one-letter difference that is not a known confusion needs more
+	// support, and two confusions need more still.
+	ocrEditMin = 5
+	ocrEditX   = 5
+	ocrTwoMin  = 10
+	ocrTwoX    = 10
 )
+
+// ocrWord is one whole word of the invisible layer, in content order.
+type ocrWord struct {
+	field int // index of the word in the fields of all spans
+	page  int
+}
 
 func fixOCRLayer(pages []*pageContent) {
 	// Usually each OCR word is its own span ending in a space, but some layers
 	// split words into pieces ("b", "e", "twern "). Only whole words are
 	// counted and corrected; a piece is never mistaken for a word.
-	type spanWords struct {
+	// The space-separated fields of every invisible span share one slice,
+	// and spans and words refer to them by index. Sized up front: whole
+	// scanned books have tens of thousands of spans.
+	type spanFields struct {
 		s      *span
-		fields []string
-		words  []int // indexes of the whole words in fields
+		lo, hi int // the span's fields are fields[lo:hi]
 	}
-	var todo []spanWords
-	f := ocrFixer{freq: map[string]int{}, caps: map[string]int{}, upper: map[string]int{}, best: map[string]string{}, tails: map[string]bool{}}
-	heads := map[string]bool{}
+	n := 0
 	for _, pc := range pages {
+		if pc.scanned {
+			n += len(pc.spans)
+		}
+	}
+	fields := make([]string, 0, 2*n)
+	spans := make([]spanFields, 0, n)
+	words := make([]ocrWord, 0, n)
+	f := ocrFixer{freq: map[string]int{}, caps: map[string]int{}, upper: map[string]int{}, tails: map[string]bool{}}
+	heads := map[string]bool{}
+	for p, pc := range pages {
 		if !pc.scanned {
 			continue
 		}
@@ -84,17 +147,38 @@ func fixOCRLayer(pages []*pageContent) {
 			if s.graphics.mode != 3 {
 				continue
 			}
-			sw := spanWords{s: s, fields: strings.Split(s.text, " ")}
-			for k, w := range sw.fields {
-				_, core, suf := splitOCRWord(w)
+			lo := len(fields)
+			for t := s.text; ; {
+				i := strings.IndexByte(t, ' ')
+				if i < 0 {
+					fields = append(fields, t)
+					break
+				}
+				fields = append(fields, t[:i])
+				t = t[i+1:]
+			}
+			sf := spanFields{s, lo, len(fields)}
+			last := sf.hi - sf.lo - 1
+			if fields[sf.hi-1] == "" && last > 0 {
+				last--
+			}
+			for k, w := range fields[sf.lo:sf.hi] {
+				pre, core, suf := splitOCRWord(w)
 				if core == "" {
 					continue
 				}
+				// Old OCR reads a line-end hyphen as a middle dot ("appli·").
+				// Elsewhere the dot is a speck. fixWord decides at a line end.
+				if dot, ok := strings.CutPrefix(suf, "·"); ok && !(k == last && ocrLineEnd(pc.spans, j)) {
+					suf = dot
+					fields[lo+k] = pre + core + suf
+				}
 				if ocrBroken(suf) {
 					heads[strings.ToLower(core)] = true
+					words = append(words, ocrWord{lo + k, p})
 					continue
 				}
-				if k == 0 && glued[j] || k == len(sw.fields)-1 && w != "" {
+				if k == 0 && glued[j] || lo+k == sf.hi-1 && w != "" {
 					continue
 				}
 				lower := strings.ToLower(core)
@@ -105,13 +189,12 @@ func fixOCRLayer(pages []*pageContent) {
 				if len(core) > 1 && !strings.ContainsAny(core, "abcdefghijklmnopqrstuvwxyz") {
 					f.upper[lower]++
 				}
-				sw.words = append(sw.words, k)
+				words = append(words, ocrWord{lo + k, p})
 			}
-			if sw.words != nil {
-				todo = append(todo, sw)
-			}
+			spans = append(spans, sf)
 		}
 	}
+	f.best = make(map[string]string, len(f.freq))
 	// The rest of a word broken at a line end ("fer" after "trans-") is not a
 	// word of its own. Remember every such tail so it is not "corrected".
 	for w := range f.freq {
@@ -121,24 +204,65 @@ func fixOCRLayer(pages []*pageContent) {
 			}
 		}
 	}
-	for _, sw := range todo {
-		for _, k := range sw.words {
-			sw.fields[k] = f.fixWord(sw.fields[k])
+	// Pieces of one word ("govern ment", "sec tion") come together when the
+	// document knows the whole word much better than either piece.
+	for i := 0; i+1 < len(words); i++ {
+		a, b := words[i], words[i+1]
+		if a.page == b.page && f.pieces(fields[a.field], fields[b.field]) {
+			fields[a.field], fields[b.field] = fields[a.field]+fields[b.field], ""
+			i++
 		}
-		sw.s.text = strings.Join(sw.fields, " ")
 	}
+	for i, w := range words {
+		if fields[w.field] == "" {
+			continue
+		}
+		var prev, next string
+		if i > 0 && words[i-1].page == w.page {
+			prev = fields[words[i-1].field]
+		}
+		if i+1 < len(words) && words[i+1].page == w.page {
+			next = fields[words[i+1].field]
+		}
+		fields[w.field] = f.fixWord(fields[w.field], prev, next)
+	}
+	for _, sf := range spans {
+		if !ocrSameText(fields[sf.lo:sf.hi], sf.s.text) {
+			sf.s.text = strings.Join(fields[sf.lo:sf.hi], " ")
+		}
+	}
+}
+
+// ocrSameText reports whether fields joined by spaces spell text, without
+// building the joined string.
+func ocrSameText(fields []string, text string) bool {
+	for k, field := range fields {
+		if k > 0 {
+			if text == "" || text[0] != ' ' {
+				return false
+			}
+			text = text[1:]
+		}
+		if !strings.HasPrefix(text, field) {
+			return false
+		}
+		text = text[len(field):]
+	}
+	return text == ""
 }
 
 // ocrGlued reports, per span, whether an invisible span continues a word
 // from a span on its left that ended in a letter or digit without a space.
 func ocrGlued(spans []span) []bool {
 	glued := make([]bool, len(spans))
-	for _, a := range spans {
+	for i := range spans {
+		a := &spans[i]
 		if a.graphics.mode != 3 || a.text == "" || !ocrAlnum(a.text[len(a.text)-1]) {
 			continue
 		}
 		end := a.box.X + a.box.W
-		for j, b := range spans {
+		for j := range spans {
+			b := &spans[j]
 			// A word space is about a quarter em; pieces of one word touch or overlap.
 			if gap := b.box.X - end; b.graphics.mode == 3 && math.Abs(b.baseline-a.baseline) < a.size*.3 && gap > -a.size*.5 && gap < a.size*.12 {
 				glued[j] = true
@@ -146,6 +270,18 @@ func ocrGlued(spans []span) []bool {
 		}
 	}
 	return glued
+}
+
+// ocrLineEnd reports whether no other invisible span follows span j on its line.
+func ocrLineEnd(spans []span, j int) bool {
+	a := &spans[j]
+	for k := range spans {
+		b := &spans[k]
+		if k != j && b.graphics.mode == 3 && math.Abs(b.baseline-a.baseline) < a.size*.3 && b.box.X > a.box.X {
+			return false
+		}
+	}
+	return true
 }
 
 // dropOCRSpecks removes invisible spans that are dirt on the scan rather than
@@ -192,31 +328,79 @@ func dropOCRSpecks(pc *pageContent, glued []bool) {
 }
 
 type ocrFixer struct {
-	freq  map[string]int    // lower-case word cores of the whole document
-	caps  map[string]int    // how many of those start with a capital
-	upper map[string]int    // and how many are all capitals ("IPC")
-	best  map[string]string // memoized replacement per lower-case core, "" for none
-	tails map[string]bool
+	freq   map[string]int    // lower-case word cores of the whole document
+	caps   map[string]int    // how many of those start with a capital
+	upper  map[string]int    // and how many are all capitals ("IPC")
+	best   map[string]string // memoized replacement per lower-case core, "" for none
+	tails  map[string]bool
+	prefix map[string]int // see prefixes
+	// Candidate spellings are built here to avoid allocations; one holds
+	// the first step of a two-step candidate.
+	buf, one []byte
+	// common lists, by length, the words frequent enough to back a
+	// one-letter correction.
+	common map[int][]string
 }
 
-// fixWord rewrites one space-separated word, keeping its punctuation.
-func (f *ocrFixer) fixWord(w string) string {
+// fixWord rewrites one space-separated word, keeping its punctuation. prev
+// and next are the words around it on the page, or "".
+func (f *ocrFixer) fixWord(w, prev, next string) string {
 	pre, core, suf := splitOCRWord(w)
+	// A middle dot ending a line is a hyphen, unless the word is complete
+	// and the document does not know the word it makes with the next one
+	// ("those· used", but "govern· ment").
+	if dot, ok := strings.CutPrefix(suf, "·"); ok {
+		_, after, _ := splitOCRWord(next)
+		rank, whole := ocrWordRank(), strings.ToLower(core+after)
+		_, listed := rank[strings.ToLower(core)]
+		_, listedWhole := rank[whole]
+		if !listed || listedWhole || f.freq[whole] > 0 {
+			return pre + core + "-" + dot
+		}
+		suf = dot
+	}
+	// A word broken at the line end is only a fragment; leave it to dehyphenation.
+	if ocrBroken(suf) {
+		return pre + core + suf
+	}
+	// "J.J." is a person's initials, not a misread bench line.
+	if a, ok := ocrAbbreviations[core]; ok && !(strings.Contains(core, ".") && strings.HasPrefix(suf, ".")) {
+		return pre + a + suf
+	}
 	// Old OCR renders "W" as a backslash and "V": "\Vas", "\vhich".
 	if strings.HasSuffix(pre, `\`) && (strings.HasPrefix(core, "V") || strings.HasPrefix(core, "v")) {
 		pre = pre[:len(pre)-1]
 		core = map[byte]string{'V': "W", 'v': "w"}[core[0]] + core[1:]
 	}
-	// Sub-section numbers: "(I)" and "(l)" are "(1)".
-	if (core == "I" || core == "l") && strings.HasSuffix(pre, "(") && strings.HasPrefix(suf, ")") {
-		return pre + "1" + suf
+	if core == "I" || core == "l" || core == "i" {
+		_, before, _ := splitOCRWord(prev)
+		_, after, _ := splitOCRWord(next)
+		switch {
+		// Sub-section numbers: "(I)" and "(l)" are "(1)".
+		case core != "i" && strings.HasSuffix(pre, "(") && strings.HasPrefix(suf, ")"):
+			return pre + "1" + suf
+		// "(1961) I SCR 1", "No. I", "PW l", "April I, 1958".
+		case pre == "" && (strings.EqualFold(after, "SCR") || strings.EqualFold(after, "SCC")):
+			return "1" + suf
+		case pre == "" && ocrBeforeNumber[strings.ToLower(before)]:
+			return "1" + suf
+		case pre == "" && ocrMonths[strings.ToLower(before)] && after != "" && ocrDigits(after):
+			return "1" + suf
+		}
 	}
-	// A word broken at the line end is only a fragment; leave it to dehyphenation.
-	if ocrBroken(suf) || !ocrCandidate(core) {
+	// "(1988) 3 sec 410" cites the SCC reports; "Sec." with its dot is a section.
+	if strings.EqualFold(core, "sec") && pre == "" && suf == "" {
+		_, before, _ := splitOCRWord(prev)
+		_, after, _ := splitOCRWord(next)
+		if before != "" && ocrDigits(before) && after != "" && ocrDigits(after) {
+			return "SCC"
+		}
+	}
+	if !ocrCandidate(core) {
 		return pre + core + suf
 	}
 	lower := strings.ToLower(core)
-	if head, rest, ok := f.joined(lower); ok {
+	if head, rest, ok := f.joined(lower, suf); ok {
 		tail := core[len(head):]
 		if b := f.replacement(rest); b != "" {
 			tail = f.spell(tail, b)
@@ -249,9 +433,10 @@ func (f *ocrFixer) spell(orig, b string) string {
 }
 
 // joined splits a rare word that the OCR glued together: "of" or "if"
-// followed by any word or a number ("ofthe", "oflndia", "of2016"), or a short
-// function word followed by "the" ("forthe", "thatthe").
-func (f *ocrFixer) joined(w string) (string, string, bool) {
+// followed by any word or a number ("ofthe", "oflndia", "of2016"), a short
+// function word followed by "the" ("forthe", "thatthe"), or by the "s." that
+// abbreviates "section" ("ands. 302").
+func (f *ocrFixer) joined(w, suf string) (string, string, bool) {
 	if f.freq[w] > ocrRareMax || ocrConfusable[w] || !ocrPlain(w) {
 		return "", "", false
 	}
@@ -271,46 +456,275 @@ func (f *ocrFixer) joined(w string) (string, string, bool) {
 	if head, ok := strings.CutSuffix(w, "the"); ok && ocrJoinedBeforeThe[head] {
 		return head, "the", true
 	}
+	if head, ok := strings.CutSuffix(w, "s"); ok && ocrJoinedBeforeThe[head] && strings.HasPrefix(suf, ".") {
+		return head, "s", true
+	}
 	return "", "", false
+}
+
+// pieces reports whether a and b are two pieces of one word.
+func (f *ocrFixer) pieces(a, b string) bool {
+	_, coreA, sufA := splitOCRWord(a)
+	preB, coreB, _ := splitOCRWord(b)
+	if sufA != "" || preB != "" || !ocrAllLetters(coreA) || !ocrAllLetters(coreB) {
+		return false
+	}
+	// The words are looked up in lower case without building new strings.
+	f.buf = f.buf[:0]
+	for _, w := range [2]string{coreA, coreB} {
+		for i := 0; i < len(w); i++ {
+			f.buf = append(f.buf, w[i]|0x20) // ASCII letters only
+		}
+	}
+	whole := f.buf
+	n := f.freq[string(whole)]
+	if n < ocrSupportMin || n < ocrSupportX*f.freq[string(whole[:len(coreA)])] || n < ocrSupportX*f.freq[string(whole[len(coreA):])] {
+		return false
+	}
+	// Two real words stay apart unless the whole is a real word too.
+	rank := ocrWordRank()
+	_, listedA := rank[string(whole[:len(coreA)])]
+	_, listedB := rank[string(whole[len(coreA):])]
+	_, listed := rank[string(whole)]
+	return listed || !listedA || !listedB
+}
+
+// prefixes maps every start of a document word used at least ocrSupportMin
+// times to the highest count among the words that start with it. A candidate
+// spelling whose unchanged start is not there cannot be supported, so the
+// confusion searches stop early.
+func (f *ocrFixer) prefixes() map[string]int {
+	if f.prefix == nil {
+		size := 0
+		for v, m := range f.freq {
+			if m >= ocrSupportMin {
+				size += len(v) + 1
+			}
+		}
+		f.prefix = make(map[string]int, size)
+		for v, m := range f.freq {
+			if m < ocrSupportMin {
+				continue
+			}
+			for k := 0; k <= len(v); k++ {
+				f.prefix[v[:k]] = max(f.prefix[v[:k]], m)
+			}
+		}
+	}
+	return f.prefix
 }
 
 // replacement returns the lower-case word a rare word should become, or "".
 func (f *ocrFixer) replacement(w string) string {
+	// No rule rewrites a word this common; most words end here.
+	if f.freq[w] > ocrRareMax {
+		return ""
+	}
 	if b, ok := f.best[w]; ok {
 		return b
 	}
+	b := f.confusion(w)
+	if b == "" {
+		b = f.nearest(w)
+	}
+	if b == "" {
+		b = f.twoConfusions(w)
+	}
+	if b == "" {
+		b = f.listed(w)
+	}
+	f.best[w] = b
+	return b
+}
+
+// confusion finds a much more frequent document word that one OCR confusion
+// turns w into.
+func (f *ocrFixer) confusion(w string) string {
 	// A wildcard at either end may be junk after a complete word ("State~"),
 	// so the word without it must be rare too.
 	n, bare := f.freq[w], strings.Trim(w, "~•")
 	if bare != w {
 		n = max(n, f.freq[bare])
 	}
+	// Short words with a slash are abbreviations such as "u/s" or "M/s".
+	if n > ocrRareMax || len(w) < 2 || ocrConfusable[bare] || f.tails[w] || strings.Contains(w, "/") && len(w) <= 4 {
+		return ""
+	}
+	need := max(ocrSupportMin, ocrSupportX*n)
 	best, bestN := "", 0
-	consider := func(v string) {
-		m := f.freq[v]
-		if m >= ocrSupportMin && m >= ocrSupportX*n && (m > bestN || m == bestN && v < best) && ocrPlain(v) {
-			best, bestN = v, m
+	consider := func(v []byte) {
+		m := f.freq[string(v)]
+		if m >= ocrSupportMin && m >= ocrSupportX*n && (m > bestN || m == bestN && string(v) < best) && ocrPlain(string(v)) {
+			best, bestN = string(v), m
 		}
 	}
-	// Short words with a slash are abbreviations such as "u/s" or "M/s".
-	if n <= ocrRareMax && len(w) >= 2 && !ocrConfusable[bare] && !f.tails[w] && !(strings.Contains(w, "/") && len(w) <= 4) {
-		for i := range len(w) {
-			for _, c := range ocrConfusions {
-				if strings.HasPrefix(w[i:], c[0]) {
-					consider(w[:i] + c[1] + w[i+len(c[0]):])
+	for i := 0; i < len(w) && f.prefixes()[w[:i]] >= need; i++ {
+		for _, c := range ocrConfusionsAt[w[i]] {
+			if strings.HasPrefix(w[i:], c[0]) {
+				f.buf = append(append(append(f.buf[:0], w[:i]...), c[1]...), w[i+len(c[0]):]...)
+				consider(f.buf)
+			}
+		}
+		for _, wild := range ocrWilds {
+			if strings.HasPrefix(w[i:], wild) {
+				for c := byte('a'); c <= 'z'; c++ {
+					f.buf = append(append(append(f.buf[:0], w[:i]...), c), w[i+len(wild):]...)
+					consider(f.buf)
 				}
 			}
-			for _, wild := range ocrWilds {
-				if strings.HasPrefix(w[i:], wild) {
-					for c := 'a'; c <= 'z'; c++ {
-						consider(w[:i] + string(c) + w[i+len(wild):])
+		}
+	}
+	return best
+}
+
+// twoConfusions finds a document word that two OCR confusions turn a rare
+// unlisted word into ("tl1e", "cou11"). Two changes need more support than one.
+func (f *ocrFixer) twoConfusions(w string) string {
+	n := f.freq[w]
+	if n > ocrRareMax || len(w) < 3 || !ocrPlain(w) || ocrConfusable[w] || f.tails[w] {
+		return ""
+	}
+	if _, listed := ocrWordRank()[w]; listed {
+		return ""
+	}
+	need := max(ocrTwoMin, ocrTwoX*n)
+	best, bestN, second := "", 0, 0
+	for i := 0; i < len(w); i++ {
+		for _, c := range ocrConfusionsAt[w[i]] {
+			if !strings.HasPrefix(w[i:], c[0]) {
+				continue
+			}
+			f.one = append(append(append(f.one[:0], w[:i]...), c[1]...), w[i+len(c[0]):]...)
+			for j := 0; j < len(f.one) && f.prefixes()[string(f.one[:j])] >= need; j++ {
+				for _, d := range ocrConfusionsAt[f.one[j]] {
+					if !strings.HasPrefix(string(f.one[j:]), d[0]) {
+						continue
+					}
+					f.buf = append(append(append(f.buf[:0], f.one[:j]...), d[1]...), f.one[j+len(d[0]):]...)
+					m := f.freq[string(f.buf)]
+					switch {
+					case m <= second || string(f.buf) == best || !ocrAllLetters(string(f.buf)):
+					case m > bestN:
+						best, bestN, second = string(f.buf), m, bestN
+					default:
+						second = m
 					}
 				}
 			}
 		}
 	}
-	f.best[w] = best
-	return best
+	if bestN >= ocrTwoMin && bestN >= ocrTwoX*max(n, 1) && 2*second <= bestN {
+		return best
+	}
+	return ""
+}
+
+// nearest finds a much more frequent document word one letter away from a
+// rare unlisted word: a letter misread in an unusual way ("ihe", "coult") or
+// lost ("cour"). Dropping a letter is not tried; it mostly turns real words
+// into other words ("bin", "aboard"), and neither is adding an inflection
+// ("cook", "commute") or reading "s" as "d" ("snd"). A digit only stands for
+// a letter when it looks like one and does not end the word ("t1e", but not
+// "no2").
+func (f *ocrFixer) nearest(w string) string {
+	n := f.freq[w]
+	if n > ocrRareMax || len(w) < 2 || !ocrPlain(w) || ocrConfusable[w] || f.tails[w] || ocrDigits(w) {
+		return ""
+	}
+	if _, listed := ocrWordRank()[w]; listed {
+		return ""
+	}
+	if f.common == nil {
+		f.common = map[int][]string{}
+		for v, m := range f.freq {
+			if m >= ocrEditMin && ocrPlain(v) {
+				f.common[len(v)] = append(f.common[len(v)], v)
+			}
+		}
+	}
+	digits := strings.ContainsAny(w, "0123456789")
+	best, bestN, second := "", 0, 0
+	try := func(v string) {
+		m := f.freq[v]
+		if m > bestN {
+			best, bestN, second = v, m, bestN
+		} else if m > second {
+			second = m
+		}
+	}
+	if len(w) >= 3 {
+		for _, v := range f.common[len(w)] {
+			if v == w {
+				continue // a rare word may itself be common enough to back others
+			}
+			i := 0
+			for w[i] == v[i] {
+				i++
+			}
+			if w[i+1:] != v[i+1:] || !ocrLetter(v[i]) {
+				continue
+			}
+			if digits && (w[i] == '0' || w[i] == '1') && i < len(w)-1 || !digits && ocrLetter(w[i]) && !(w[i] == 's' && v[i] == 'd') {
+				try(v)
+			}
+		}
+	}
+	if !digits {
+		for _, v := range f.common[len(w)+1] {
+			i := 0
+			for i < len(w) && w[i] == v[i] {
+				i++
+			}
+			if w[i:] == v[i+1:] && ocrLetter(v[i]) && !(i == len(w) && (v[i] == 's' || v[i] == 'd')) {
+				try(v)
+			}
+		}
+	}
+	if bestN >= ocrEditX*max(n, 1) && 2*second <= bestN {
+		return best
+	}
+	return ""
+}
+
+// listed corrects a word the document gives no evidence for: it becomes the
+// most common listed word one OCR confusion away, unless another listed word
+// nearly as common is also one confusion away.
+func (f *ocrFixer) listed(w string) string {
+	if f.freq[w] > 2 || len(w) < 4 || ocrConfusable[w] || f.tails[w] || !ocrPlain(w) {
+		return ""
+	}
+	// Digits only count as letters inside a word ("se1vice"), not in "123a".
+	for i := 0; i < len(w); i++ {
+		if !ocrLetter(w[i]) && (w[i] != '0' && w[i] != '1' || i == 0 || i == len(w)-1) {
+			return ""
+		}
+	}
+	rank := ocrWordRank()
+	if _, listed := rank[w]; listed {
+		return ""
+	}
+	best, r0, r1 := "", len(rank), len(rank)
+	for i := 0; i < len(w); i++ {
+		for _, c := range ocrConfusionsAt[w[i]] {
+			if !strings.HasPrefix(w[i:], c[0]) {
+				continue
+			}
+			f.buf = append(append(append(f.buf[:0], w[:i]...), c[1]...), w[i+len(c[0]):]...)
+			r, ok := rank[string(f.buf)]
+			switch {
+			case !ok || string(f.buf) == best:
+			case r < r0:
+				best, r0, r1 = string(f.buf), r, r0
+			case r < r1:
+				r1 = r
+			}
+		}
+	}
+	// Ranks grow fast in the long tail, hence the offset.
+	if best != "" && r1 >= 4*(r0+50) {
+		return best
+	}
+	return ""
 }
 
 // ocrBroken reports whether a word ends in a line-end hyphen. Old OCR also
@@ -360,6 +774,16 @@ func ocrCandidate(core string) bool {
 		}
 	}
 	return letter
+}
+
+// ocrAllLetters reports whether a word is only ASCII letters.
+func ocrAllLetters(w string) bool {
+	for i := 0; i < len(w); i++ {
+		if !ocrLetter(w[i]) {
+			return false
+		}
+	}
+	return w != ""
 }
 
 // ocrPlain reports whether a word is only ASCII letters and digits.
