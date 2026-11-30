@@ -82,6 +82,9 @@ type pageContent struct {
 	paths   []vectorPath
 	pathBox Rect
 	hasPath bool
+	// scanned is set when an image XObject covers most of the page, even one
+	// whose encoding cannot be decoded. It gates the OCR text-layer cleanup.
+	scanned bool
 }
 type graphics struct {
 	ctm, tm, tl                                      matrix
@@ -501,6 +504,9 @@ func (i *interpreter) xobject(key string) error {
 		return nil
 	}
 	if named(s.dict["Subtype"]) == "Image" {
+		if r := i.g.ctm.rect(0, 0, 1, 1); r.W*r.H > i.page.page.Width*i.page.page.Height/2 {
+			i.page.scanned = true
+		}
 		id, e := i.p.image(s, i.page.page.Number)
 		if e != nil {
 			if errors.Is(e, ErrLimit) {

@@ -23,3 +23,13 @@ FontTools 4.66.1 (`cffLib` and `encodings.StandardEncoding`). The MIT license
 is retained in `FONTTOOLS-LICENSE` and embedded alongside the tables. No
 FontTools parsing or outline implementation is included or used at runtime.
 The bounded Go charset/encoding reader is implemented in `cff_names.go`.
+
+## OCR confusable words
+
+`ocr-confusable-words.txt` (520 words, 2,505 bytes) is used by `ocrlayer.go`.
+Each entry is a real word that one OCR confusion from `ocrConfusions` turns
+into another real word ("bill" and "hill"), so the frequency-based correction
+must never rewrite it. It was generated from the reference transcriptions of
+the development half of the scanned-page benchmark (PDFs at even positions in
+sorted order): every alphabetic word seen in at least 2 of those PDFs whose
+confusion variant is also such a word. The other half was kept for evaluation.

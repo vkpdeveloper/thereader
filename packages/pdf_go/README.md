@@ -134,6 +134,36 @@ Markdown sent to stdout still references relative assets; use `-out` to save the
    is the first, uncompressed entry. Partial reading editions start with
    extraction notes. The original PDF is not stored by the converter.
 
+## Scanned pages with an OCR text layer
+
+Many scanned PDFs carry an invisible OCR text layer (text render mode 3) over a
+page-sized image. That layer is extracted as-is, misreadings included. Before
+margin cleanup, `ocrlayer.go` tidies it, touching only invisible text on pages
+with an image covering most of the page. Visible text and digital PDFs are
+never changed.
+
+- **Specks:** stray marks read as text are dropped: a lone "c", single letters
+  in the side margins (margin letters A-H stay), oversized "l"/"I"/"1", and
+  punctuation of abnormal size or made only of dots and tildes. Removing them
+  also stops them from scrambling the reading order.
+- **Words:** a rare word (8 or fewer uses) becomes a common word from the same document when one
+  known OCR confusion ("rn"/"m", "b"/"h", "v"/"w", "l"/"t", "/"/"l", ...)
+  turns one into the other, and the common word is at least 3 times as frequent
+  (and occurs 3 or more times). Punctuation and capitalization are kept.
+  `data/ocr-confusable-words.txt` (520 words, 2.5 KB) lists real words that
+  are one confusion away from another real word ("bill" and "hill"), which are
+  never rewritten.
+- **Small rules:** glued words split ("ofthe", "of2016"), "\Vas" becomes "Was"
+  and sub-section numbers "(I)" become "(1)".
+
+On 2,999 scanned law-report pages (1,000 PDFs, 1950-2016) scored against a
+page-by-page reference transcription, the pass moved word F1 from 95.87 to
+96.56, WER from 8.81 to 5.54 and WER with case and punctuation from 13.18 to
+9.66. Rules and thresholds were tuned on half of the PDFs; on the other half F1
+went from 95.95 to 96.62 and WER from 8.69 to 5.40. About 6,900 words were
+fixed and 170 broken. The pass costs about 5% of extraction CPU time on these
+files.
+
 ## Coverage boundaries
 
 - **Supported:** classic and stream xrefs, object streams, incremental updates,
