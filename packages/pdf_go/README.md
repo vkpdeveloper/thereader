@@ -36,6 +36,9 @@ _ = epub
 
 Use `Options.Limits` to lower input, object, page, stream, operation, span, image or generated-asset
 limits. `KeepArtifacts` retains marked artifacts and repeated margin text.
+`NoImageAssets` is for callers that only need text: raster images are still
+decoded, so the same image blocks appear, but they get no asset and page scans
+are not re-encoded as PNG.
 Independent calls are safe to run concurrently. A call does not retain the input
 after its returned document is released. JPEG assets may reference the input
 buffer, so treat the input as immutable while using the document.
@@ -76,6 +79,10 @@ go build -o /tmp/pdf ./cmd/pdf
 /tmp/pdf -format text book.pdf
 /tmp/pdf -repeat 6 -format json -out book.json book.pdf
 ```
+
+`-format text` sets `NoImageAssets`, since its output never references assets.
+The CLI also raises the Go GC target (`GOGC=400`) unless `GOGC` is set, which
+suits one extraction per process.
 
 Repeat timings include parse, stream decoding, Unicode recovery, layout,
 images and Markdown. Input file I/O, CLI startup, JSON serialization and EPUB

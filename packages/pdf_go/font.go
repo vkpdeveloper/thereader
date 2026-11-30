@@ -15,8 +15,7 @@ type font struct {
 	base                              string
 	bold, italic, mono, cid, vertical bool
 	encoding                          [256]string
-	unicode                           map[string]string
-	lengths                           []int
+	unicode                           toUnicode
 	widths                            map[uint32]float64
 	defaultWidth                      float64
 	math                              bool
@@ -284,7 +283,7 @@ func (p *pdf) font(v any, page int) *font {
 			}
 			p.warn("font-unicode", page, e.Error())
 		} else {
-			f.unicode, f.lengths, e = parseCMap(b)
+			f.unicode, e = parseCMap(b)
 			if e != nil {
 				if errors.Is(e, ErrLimit) {
 					p.err = e
@@ -307,11 +306,11 @@ func (p *pdf) font(v any, page int) *font {
 			p.warn("font-encoding", page, "Embedded simple-font encoding could not be resolved; StandardEncoding fallback is approximate.")
 		}
 	}
-	if f.cid && len(f.unicode) == 0 {
+	if f.cid && f.unicode.empty() {
 		p.warn("missing-unicode", page, "CID font "+f.base+" has no usable ToUnicode map; unmapped glyphs are marked �.")
 	}
 	if strings.Contains(lower, "symbol") || strings.Contains(lower, "dingbat") {
-		if len(f.unicode) == 0 {
+		if f.unicode.empty() {
 			p.warn("symbol-font", page, "Symbol font "+f.base+" has no ToUnicode map; glyphs need review.")
 		}
 	}
@@ -321,8 +320,102 @@ func (p *pdf) font(v any, page int) *font {
 	return f
 }
 
-func parseCMap(b []byte) (map[string]string, []int, error) {
+// toUnicode maps character codes to text. bfrange entries with a single
+// destination string stay as ranges instead of being expanded: OCR text layers
+// declare all 65,536 two-byte codes as 256 ranges on every page, and expanding
+// them into a map per font dominated extraction time.
+type toUnicode struct {
+	chars map[string]string
+	// ranges are sorted by code size, then start. They overlap neither each
+	// other nor chars, so declaration order cannot change any lookup.
+	ranges  []codeRange
+	lengths []int
+}
+
+// codeRange maps lo..hi (codes of size bytes) to dst incremented by the offset.
+type codeRange struct {
+	lo, hi uint32
+	size   int
+	dst    []byte
+}
+
+func (m toUnicode) empty() bool { return len(m.chars) == 0 && len(m.ranges) == 0 }
+
+func (m toUnicode) lookup(code string) (string, bool) {
+	if u, ok := m.chars[code]; ok {
+		return u, true
+	}
+	if r := m.rangeOf(code); r != nil {
+		return rangeText(r.dst, codeValue(code)-r.lo), true
+	}
+	return "", false
+}
+
+func (m toUnicode) rangeOf(code string) *codeRange {
+	c := codeValue(code)
+	i := sort.Search(len(m.ranges), func(i int) bool {
+		r := m.ranges[i]
+		return r.size > len(code) || r.size == len(code) && r.hi >= c
+	})
+	if i < len(m.ranges) && m.ranges[i].size == len(code) && m.ranges[i].lo <= c {
+		return &m.ranges[i]
+	}
+	return nil
+}
+
+// conflicts reports whether a code is mapped more than once. Then the later
+// declaration wins, which only the expanded form represents.
+func (m toUnicode) conflicts() bool {
+	for i := 1; i < len(m.ranges); i++ {
+		a, b := m.ranges[i-1], m.ranges[i]
+		if a.size == b.size && b.lo <= a.hi {
+			return true
+		}
+	}
+	for code := range m.chars {
+		if m.rangeOf(code) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// rangeText adds offset to the last bytes of a bfrange destination, as the
+// CMap specification defines, and decodes the result as UTF-16BE.
+func rangeText(dst []byte, offset uint32) string {
+	if len(dst) == 2 {
+		// The common single-unit case, without the general case's slices.
+		// Both drop a carry out of the 16-bit unit.
+		r := rune(binary.BigEndian.Uint16(dst) + uint16(offset))
+		if utf16.IsSurrogate(r) {
+			r = utf8.RuneError
+		}
+		var buf [utf8.UTFMax]byte
+		return string(buf[:utf8.EncodeRune(buf[:], r)])
+	}
+	b := append([]byte(nil), dst...)
+	carry := int(offset)
+	for j := len(b) - 1; j >= 0 && carry > 0; j-- {
+		carry += int(b[j])
+		b[j] = byte(carry)
+		carry >>= 8
+	}
+	return utf16String(b)
+}
+
+func parseCMap(b []byte) (toUnicode, error) {
+	m, err := readCMap(b, false)
+	if m.conflicts() {
+		m, err = readCMap(b, true)
+	}
+	return m, err
+}
+
+// readCMap reads bfchar and bfrange entries. Unless expand is set, ranges with
+// a single destination string are kept compact.
+func readCMap(b []byte, expand bool) (toUnicode, error) {
 	result := map[string]string{}
+	var ranges []codeRange
 	lens := map[int]bool{}
 	l := lexer{b: b}
 	expanded := 0
@@ -340,22 +433,22 @@ func parseCMap(b []byte) (map[string]string, []int, error) {
 		}
 		count := integer(prev)
 		if count < 0 || count > 65536 {
-			return nil, nil, ErrLimit
+			return toUnicode{}, ErrLimit
 		}
 		switch k {
 		case "beginbfchar":
 			expanded += count
 			if expanded > 100000 {
-				return nil, nil, ErrLimit
+				return toUnicode{}, ErrLimit
 			}
 			for i := 0; i < count && l.err == nil; i++ {
 				src, ok := l.value(0).(literal)
 				dest, ok2 := l.value(0).(literal)
 				if !ok || !ok2 || len(src) < 1 || len(src) > 4 {
-					return nil, nil, ErrInvalid
+					return toUnicode{}, ErrInvalid
 				}
 				if len(dest) > 256 {
-					return nil, nil, ErrLimit
+					return toUnicode{}, ErrLimit
 				}
 				result[string(src)] = utf16String([]byte(dest))
 				lens[len(src)] = true
@@ -366,45 +459,45 @@ func parseCMap(b []byte) (map[string]string, []int, error) {
 				z, ok2 := l.value(0).(literal)
 				dest := l.value(0)
 				if !ok || !ok2 || len(a) < 1 || len(a) > 4 || len(a) != len(z) {
-					return nil, nil, ErrInvalid
+					return toUnicode{}, ErrInvalid
 				}
 				start, end := codeValue(string(a)), codeValue(string(z))
 				if end < start || end-start > 65536 {
-					return nil, nil, ErrLimit
+					return toUnicode{}, ErrLimit
 				}
 				expanded += int(end-start) + 1
 				if expanded > 100000 {
-					return nil, nil, ErrLimit
+					return toUnicode{}, ErrLimit
 				}
 				lens[len(a)] = true
+				if d, ok := dest.(literal); ok && !expand {
+					if len(d) > 256 {
+						return toUnicode{}, ErrLimit
+					}
+					ranges = append(ranges, codeRange{start, end, len(a), []byte(d)})
+					continue
+				}
 				for offset := uint32(0); offset <= end-start; offset++ {
 					c := start + offset
 					key := codeBytes(c, len(a))
 					switch d := dest.(type) {
 					case literal:
 						if len(d) > 256 {
-							return nil, nil, ErrLimit
+							return toUnicode{}, ErrLimit
 						}
-						dst := []byte(d)
-						carry := int(c - start)
-						for j := len(dst) - 1; j >= 0 && carry > 0; j-- {
-							carry += int(dst[j])
-							dst[j] = byte(carry)
-							carry >>= 8
-						}
-						result[key] = utf16String(dst)
+						result[key] = rangeText([]byte(d), c-start)
 					case array:
 						j := int(c - start)
 						if j < len(d) {
 							s, _ := d[j].(literal)
 							if len(s) > 256 {
-								return nil, nil, ErrLimit
+								return toUnicode{}, ErrLimit
 							}
 							result[key] = utf16String([]byte(s))
 						}
 					}
 					if len(result) > 100000 {
-						return nil, nil, ErrLimit
+						return toUnicode{}, ErrLimit
 					}
 				}
 			}
@@ -416,7 +509,13 @@ func parseCMap(b []byte) (map[string]string, []int, error) {
 		lengths = append(lengths, n)
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(lengths)))
-	return result, lengths, l.err
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].size != ranges[j].size {
+			return ranges[i].size < ranges[j].size
+		}
+		return ranges[i].lo < ranges[j].lo
+	})
+	return toUnicode{result, ranges, lengths}, l.err
 }
 func codeValue(s string) uint32 {
 	var n uint32
@@ -435,9 +534,9 @@ func codeBytes(n uint32, length int) string {
 }
 
 func (f *font) glyph(s string) (string, uint32, int) {
-	for _, n := range f.lengths {
+	for _, n := range f.unicode.lengths {
 		if n <= len(s) {
-			if u, ok := f.unicode[s[:n]]; ok {
+			if u, ok := f.unicode.lookup(s[:n]); ok {
 				return u, codeValue(s[:n]), n
 			}
 		}

@@ -67,7 +67,7 @@ func (p *pdf) image(s *stream, page int) (string, error) {
 			if err != nil {
 				return "", err
 			}
-		} else {
+		} else if !p.opts.NoImageAssets {
 			id = p.addAsset(b, "image/jpeg", "jpg", w, h)
 		}
 	case "CCITTFaxDecode", "CCF":
@@ -102,6 +102,9 @@ func (p *pdf) image(s *stream, page int) (string, error) {
 }
 
 func (p *pdf) pngAsset(img image.Image, w, h int) (string, error) {
+	if p.opts.NoImageAssets {
+		return "", nil
+	}
 	var out bytes.Buffer
 	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
 	if err := encoder.Encode(&out, img); err != nil {

@@ -26,8 +26,14 @@ type lexer struct {
 	nodes int
 }
 
-func white(b byte) bool     { return b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 }
-func delimiter(b byte) bool { return white(b) || bytes.IndexByte([]byte("()<>[]{}/%"), b) >= 0 }
+func white(b byte) bool { return b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 }
+func delimiter(b byte) bool {
+	switch b {
+	case '(', ')', '<', '>', '[', ']', '{', '}', '/', '%':
+		return true
+	}
+	return white(b)
+}
 func (l *lexer) fail(s string) {
 	if l.err == nil {
 		l.err = fmt.Errorf("%w at byte %d: %s", ErrInvalid, l.pos, s)
@@ -48,13 +54,16 @@ func (l *lexer) skip() {
 		break
 	}
 }
-func (l *lexer) word() string {
+func (l *lexer) word() string { return string(l.token()) }
+
+// token is word without the string allocation, for tokens that are only compared.
+func (l *lexer) token() []byte {
 	l.skip()
 	start := l.pos
 	for l.pos < len(l.b) && !delimiter(l.b[l.pos]) {
 		l.pos++
 	}
-	return string(l.b[start:l.pos])
+	return l.b[start:l.pos]
 }
 func (l *lexer) value(depth int) any {
 	if l.err != nil {
@@ -96,6 +105,12 @@ func (l *lexer) value(depth int) any {
 		return name(out)
 	case '(':
 		l.pos++
+		// Most strings have no escapes, nesting or line ends to rewrite.
+		if end := bytes.IndexAny(l.b[l.pos:], "()\\\r"); end >= 0 && l.b[l.pos+end] == ')' {
+			s := literal(l.b[l.pos : l.pos+end])
+			l.pos += end + 1
+			return s
+		}
 		nesting := 1
 		out := make([]byte, 0, 64)
 		for l.pos < len(l.b) {
@@ -214,12 +229,12 @@ func (l *lexer) value(depth int) any {
 			}
 		}
 	default:
-		w := l.word()
-		if w == "" {
+		w := l.token()
+		if len(w) == 0 {
 			l.fail("unexpected delimiter")
 			return nil
 		}
-		switch w {
+		switch string(w) {
 		case "true":
 			return true
 		case "false":
@@ -231,17 +246,22 @@ func (l *lexer) value(depth int) any {
 		if !numeric {
 			return keyword(w)
 		}
-		if v, e := strconv.ParseFloat(w, 64); e == nil {
+		if v, e := strconv.ParseFloat(string(w), 64); e == nil {
 			if math.IsInf(v, 0) || math.IsNaN(v) || math.Abs(v) > 1e15 {
 				l.fail("invalid number")
 				return nil
 			}
+			// Every whole number might start an "id gen R" reference. Content
+			// streams are mostly numbers followed by operators, so the lookahead
+			// skips Atoi, whose error allocates, when it cannot succeed.
 			if v >= 0 && v == math.Trunc(v) {
 				saved := l.pos
-				w2 := l.word()
-				g, e := strconv.Atoi(w2)
-				if e == nil && g >= 0 && g <= 65535 && l.word() == "R" {
-					return ref{int(v), g}
+				w2 := l.token()
+				if len(w2) > 0 && (w2[0] >= '0' && w2[0] <= '9' || w2[0] == '+' || w2[0] == '-') {
+					g, e := strconv.Atoi(string(w2))
+					if e == nil && g >= 0 && g <= 65535 && string(l.token()) == "R" {
+						return ref{int(v), g}
+					}
 				}
 				l.pos = saved
 			}

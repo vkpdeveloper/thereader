@@ -150,7 +150,7 @@ var svgColor = regexp.MustCompile(`#[0-9a-fA-F]{6}`)
 
 func monochromeMath(spans []span, paths []vectorPath) bool {
 	for _, s := range spans {
-		if s.graphics.fill != "#000000" && s.graphics.fill != "#ffffff" {
+		if s.graphics == nil || s.graphics.fill != "#000000" && s.graphics.fill != "#ffffff" {
 			return false
 		}
 	}

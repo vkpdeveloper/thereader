@@ -58,3 +58,19 @@ func TestJPEGDecodeAndScaledSoftMask(t *testing.T) {
 		t.Fatalf("mask/decode: %v %v", left, right)
 	}
 }
+
+func TestNoImageAssetsStillValidatesImages(t *testing.T) {
+	p, err := openPDF(simplePDF(""), Options{NoImageAssets: true}.normalized())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gray := dict{"Width": float64(2), "Height": float64(1), "BitsPerComponent": float64(8), "ColorSpace": name("DeviceGray")}
+	if id, err := p.image(&stream{dict: gray, raw: []byte{0, 128}}, 1); err != nil || id != "" || len(p.out.Assets) != 0 {
+		t.Fatalf("valid image: %q %v %d", id, err, len(p.out.Assets))
+	}
+	// An image the default path rejects must stay rejected, or text output
+	// would gain an image block that the default output does not have.
+	if _, err := p.image(&stream{dict: gray, raw: []byte{0}}, 1); err == nil {
+		t.Fatal("truncated image was accepted")
+	}
+}

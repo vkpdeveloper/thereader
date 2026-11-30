@@ -62,7 +62,9 @@ type span struct {
 	script             string
 	font               *font
 	encoded            string
-	graphics           graphics
+	// A pointer keeps span small: layout copies spans by value several times,
+	// while only math rendering reads the graphics state.
+	graphics *graphics
 }
 type ruling struct{ x1, y1, x2, y2 float64 }
 type vectorPath struct {
@@ -480,7 +482,9 @@ func (i *interpreter) show(s string) error {
 	if !i.p.opts.KeepArtifacts && math.Abs(transform[1]) > math.Abs(transform[0])*2 && (box.X+box.W < i.page.page.Width*.08 || box.X > i.page.page.Width*.92) {
 		return nil
 	}
-	i.page.spans = append(i.page.spans, span{text: str, box: box, size: size, bold: g.font.bold, italic: g.font.italic, mono: g.font.mono, role: role, mcid: mcid, baseline: baseline, font: g.font, encoded: encoded, graphics: saved})
+	// Copied here so only emitted spans allocate, not every show.
+	state := saved
+	i.page.spans = append(i.page.spans, span{text: str, box: box, size: size, bold: g.font.bold, italic: g.font.italic, mono: g.font.mono, role: role, mcid: mcid, baseline: baseline, font: g.font, encoded: encoded, graphics: &state})
 	return nil
 }
 func finiteRect(r Rect) bool {
