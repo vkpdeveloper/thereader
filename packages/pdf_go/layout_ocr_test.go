@@ -79,3 +79,29 @@ func TestSideNotesLeaveTheBodyOfAScannedPage(t *testing.T) {
 		t.Fatalf("digital page split: %v", lineTexts(makeLines(margin)))
 	}
 }
+
+func TestWrappedTableCellsReadCellByCell(t *testing.T) {
+	read := func(baselines []float64) []string {
+		var spans []span
+		for k, b := range baselines {
+			spans = append(spans, wordRow(fmt.Sprintf("l%d.", k), 60, 200, b, 9.9, 0)...)
+			spans = append(spans, wordRow(fmt.Sprintf("r%d.", k), 260, 400, b, 9.9, 0)...)
+		}
+		var firsts []string
+		for _, text := range lineTexts(columnOrder(makeLines(spans), 460)) {
+			firsts = append(firsts, strings.Fields(text)[0])
+		}
+		return firsts
+	}
+	// Two rows of a table, each cell wrapped over two lines, with blank
+	// space between the rows in both columns.
+	table := read([]float64{100, 112, 140, 152})
+	if got, want := strings.Join(table, " "), "l0.0 l1.0 r0.0 r1.0 l2.0 l3.0 r2.0 r3.0"; got != want {
+		t.Fatalf("table order %q, want %q", got, want)
+	}
+	// Prose columns at an even leading read as one column, then the other.
+	prose := read([]float64{100, 112, 124, 136})
+	if got, want := strings.Join(prose, " "), "l0.0 l1.0 l2.0 l3.0 r0.0 r1.0 r2.0 r3.0"; got != want {
+		t.Fatalf("prose order %q, want %q", got, want)
+	}
+}
