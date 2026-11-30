@@ -286,7 +286,9 @@ func decodeFax(data []byte, w, h, k int, eol, align bool, limit int, check func(
 	}
 	return out, nil
 }
-func (p *pdf) faxImage(s *stream, b []byte, w, h int) ([]byte, error) {
+
+// faxParams returns a CCITT image's decode parameters once they match its size.
+func (p *pdf) faxParams(s *stream, w, h int) (dict, error) {
 	params := p.array(s.dict["DecodeParms"])
 	d := p.dict(s.dict["DecodeParms"])
 	if len(params) > 0 {
@@ -300,9 +302,16 @@ func (p *pdf) faxImage(s *stream, b []byte, w, h int) ([]byte, error) {
 	if columns != w || (rows != 0 && rows != h) {
 		return nil, fmt.Errorf("%w: CCITT dimensions", ErrInvalid)
 	}
+	return d, nil
+}
+func (p *pdf) faxImage(s *stream, b []byte, w, h int) ([]byte, error) {
+	d, e := p.faxParams(s, w, h)
+	if e != nil {
+		return nil, e
+	}
 	eol, _ := p.resolve(d["EndOfLine"]).(bool)
 	align, _ := p.resolve(d["EncodedByteAlign"]).(bool)
-	b, e := decodeFax(b, w, h, integer(p.resolve(d["K"])), eol, align, p.opts.Limits.DecodedBytes-p.decodedSize, p.check)
+	b, e = decodeFax(b, w, h, integer(p.resolve(d["K"])), eol, align, p.opts.Limits.DecodedBytes-p.decodedSize, p.check)
 	if e != nil {
 		return nil, e
 	}

@@ -41,35 +41,41 @@ func (p *pdf) image(s *stream, page int) (string, error) {
 	if w <= 0 || h <= 0 || w > p.opts.Limits.ImagePixels/h {
 		return "", ErrLimit
 	}
+	var id string
+	var e error
+	if p.opts.NoImageAssets {
+		e = p.checkImage(s, w, h, page)
+	} else {
+		id, e = p.imageAsset(s, w, h, page)
+	}
+	if e != nil {
+		return "", e
+	}
+	p.assetIDs[s] = id
+	return id, nil
+}
+
+func (p *pdf) imageAsset(s *stream, w, h, page int) (string, error) {
 	b, kind, e := p.decodeFilters(s, false)
 	if e != nil {
 		return "", e
 	}
-	var id string
 	switch kind {
 	case "DCTDecode", "DCT":
 		if s.dict["Mask"] != nil {
 			p.warn("image-mask", page, "Color-key or explicit image masks are not applied.")
 		}
-		cfg, e := jpeg.DecodeConfig(bytes.NewReader(b))
-		if e != nil {
-			return "", fmt.Errorf("invalid JPEG image: %w", e)
-		}
-		if cfg.Width != w || cfg.Height != h {
-			return "", fmt.Errorf("invalid JPEG dimensions")
+		if e := checkJPEG(b, w, h); e != nil {
+			return "", e
 		}
 		if s.dict["SMask"] != nil || s.dict["Decode"] != nil {
 			img, err := p.jpegRaster(s, b, w, h, page)
 			if err != nil {
 				return "", err
 			}
-			id, err = p.pngAsset(img, w, h)
-			if err != nil {
-				return "", err
-			}
-		} else if !p.opts.NoImageAssets {
-			id = p.addAsset(b, "image/jpeg", "jpg", w, h)
+			return p.pngAsset(img, w, h)
 		}
+		return p.addAsset(b, "image/jpeg", "jpg", w, h), nil
 	case "CCITTFaxDecode", "CCF":
 		b, e = p.faxImage(s, b, w, h)
 		if e != nil {
@@ -79,32 +85,114 @@ func (p *pdf) image(s *stream, page int) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		id, err = p.pngAsset(img, w, h)
-		if err != nil {
-			return "", err
-		}
-	case "JPXDecode":
-		return "", fmt.Errorf("JPEG 2000 images require an unsupported decoder")
+		return p.pngAsset(img, w, h)
 	case "":
 		img, e := p.raster(s, b, w, h, page)
 		if e != nil {
 			return "", e
 		}
-		id, e = p.pngAsset(img, w, h)
-		if e != nil {
-			return "", e
-		}
-	default:
-		return "", fmt.Errorf("unsupported image encoding %s", kind)
+		return p.pngAsset(img, w, h)
 	}
-	p.assetIDs[s] = id
-	return id, nil
+	return "", unsupportedImage(kind)
+}
+
+// checkImage is imageAsset for callers that never see the pixels. It makes
+// the checks that need no image data (filter chain, JPEG header, CCITT
+// parameters, color space, bit depth, palette, soft mask, the length of
+// uncompressed samples) and decompresses or decodes nothing, so a page scan
+// costs almost nothing. Damaged compressed data goes unnoticed.
+func (p *pdf) checkImage(s *stream, w, h, page int) error {
+	kind, packed, e := p.imageFilter(s)
+	if e != nil {
+		return e
+	}
+	switch kind {
+	case "DCTDecode", "DCT":
+		if s.dict["Mask"] != nil {
+			p.warn("image-mask", page, "Color-key or explicit image masks are not applied.")
+		}
+		b := s.raw
+		if packed { // rare: the JPEG header is only readable once unwrapped
+			if b, _, e = p.decodeFilters(s, false); e != nil {
+				return e
+			}
+		}
+		if e := checkJPEG(b, w, h); e != nil {
+			return e
+		}
+		if s.dict["SMask"] == nil && s.dict["Decode"] == nil {
+			return nil
+		}
+		if n := len(p.array(s.dict["Decode"])); n != 0 && n != 2 && n != 6 && n != 8 {
+			return fmt.Errorf("unsupported JPEG Decode array")
+		}
+		return p.checkSoftMask(s, w, h, page)
+	case "CCITTFaxDecode", "CCF":
+		if _, e := p.faxParams(s, w, h); e != nil {
+			return e
+		}
+		_, e = p.rasterFormat(s, page)
+		if e == nil {
+			e = p.checkSoftMask(s, w, h, page)
+		}
+		return e
+	case "":
+		f, e := p.rasterFormat(s, page)
+		if e != nil {
+			return e
+		}
+		if !packed && h > len(s.raw)/((w*f.channels*f.bits+7)/8) {
+			return fmt.Errorf("%w: truncated image", ErrInvalid)
+		}
+		return p.checkSoftMask(s, w, h, page)
+	}
+	return unsupportedImage(kind)
+}
+
+func unsupportedImage(kind string) error {
+	if kind == "JPXDecode" {
+		return fmt.Errorf("JPEG 2000 images require an unsupported decoder")
+	}
+	return fmt.Errorf("unsupported image encoding %s", kind)
+}
+
+func checkJPEG(b []byte, w, h int) error {
+	cfg, e := jpeg.DecodeConfig(bytes.NewReader(b))
+	if e != nil {
+		return fmt.Errorf("invalid JPEG image: %w", e)
+	}
+	if cfg.Width != w || cfg.Height != h {
+		return fmt.Errorf("invalid JPEG dimensions")
+	}
+	return nil
+}
+
+// imageFilter reads an image's filter chain the way decodeFilters does, without
+// decoding: kind is the final image filter ("" for plain samples) and packed
+// reports general filters (Flate, LZW, ...) before it.
+func (p *pdf) imageFilter(s *stream) (kind string, packed bool, err error) {
+	filters := p.array(s.dict["Filter"])
+	if n, ok := p.resolve(s.dict["Filter"]).(name); ok {
+		filters = array{n}
+	}
+	for i, f := range filters {
+		kind := named(p.resolve(f))
+		switch {
+		case imageFilters[kind]:
+			if i != len(filters)-1 {
+				return "", false, fmt.Errorf("unsupported image filter chain")
+			}
+			return kind, packed, nil
+		case generalFilters[kind]:
+			packed = true
+		default:
+			return "", false, fmt.Errorf("unsupported stream filter %s", kind)
+		}
+	}
+	return "", packed, nil
 }
 
 func (p *pdf) pngAsset(img image.Image, w, h int) (string, error) {
-	if p.opts.NoImageAssets {
-		return "", nil
-	}
 	var out bytes.Buffer
 	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
 	if err := encoder.Encode(&out, img); err != nil {
@@ -167,21 +255,25 @@ func (p *pdf) jpegRaster(s *stream, b []byte, w, h, page int) (*image.NRGBA, err
 	return img, nil
 }
 
-func (p *pdf) raster(s *stream, b []byte, w, h, page int) (image.Image, error) {
-	bits := integer(p.resolve(s.dict["BitsPerComponent"]))
+// rasterFormat describes how an image's samples map to colors.
+type rasterFormat struct {
+	bits, channels, high int
+	indexed              bool
+	palette              []byte // RGB triples, when indexed
+}
+
+func (p *pdf) rasterFormat(s *stream, page int) (rasterFormat, error) {
+	f := rasterFormat{high: 255, channels: 1}
+	f.bits = integer(p.resolve(s.dict["BitsPerComponent"]))
 	mask, _ := s.dict["ImageMask"].(bool)
 	if mask {
-		bits = 1
+		f.bits = 1
 	}
-	if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 {
-		return nil, fmt.Errorf("unsupported image bit depth %d", bits)
+	if f.bits != 1 && f.bits != 2 && f.bits != 4 && f.bits != 8 && f.bits != 16 {
+		return f, fmt.Errorf("unsupported image bit depth %d", f.bits)
 	}
 	cs := p.resolve(s.dict["ColorSpace"])
 	kind := named(cs)
-	palette := []byte(nil)
-	indexed := false
-	high := 255
-	channels := 1
 	if a := asArray(cs); len(a) > 0 {
 		kind = named(a[0])
 		switch kind {
@@ -200,30 +292,30 @@ func (p *pdf) raster(s *stream, b []byte, w, h, page int) (image.Image, error) {
 			p.warn("icc-profile", page, "Embedded image ICC profiles are approximated in device color space.")
 		case "Indexed", "I":
 			if len(a) < 4 {
-				return nil, ErrInvalid
+				return f, ErrInvalid
 			}
 			base, err := p.imageBaseColor(a[1], page)
 			if err != nil {
-				return nil, err
+				return f, err
 			}
-			indexed = true
-			high = integer(p.resolve(a[2]))
-			if bits > 8 || high < 0 || high > 255 {
-				return nil, ErrInvalid
+			f.indexed = true
+			f.high = integer(p.resolve(a[2]))
+			if f.bits > 8 || f.high < 0 || f.high > 255 {
+				return f, ErrInvalid
 			}
 			switch v := p.resolve(a[3]).(type) {
 			case literal:
-				palette = []byte(v)
+				f.palette = []byte(v)
 			case *stream:
 				var e error
-				palette, e = p.decode(v)
+				f.palette, e = p.decode(v)
 				if e != nil {
-					return nil, e
+					return f, e
 				}
 			}
-			palette, err = indexedRGB(palette, high, base)
+			f.palette, err = indexedRGB(f.palette, f.high, base)
 			if err != nil {
-				return nil, err
+				return f, err
 			}
 		case "CalRGB":
 			kind = "DeviceRGB"
@@ -237,17 +329,26 @@ func (p *pdf) raster(s *stream, b []byte, w, h, page int) (image.Image, error) {
 	}
 	switch kind {
 	case "DeviceRGB", "RGB":
-		channels = 3
+		f.channels = 3
 	case "DeviceCMYK", "CMYK":
-		channels = 4
+		f.channels = 4
 	case "DeviceGray", "G", "Indexed", "I":
 	case "":
 		if !mask {
-			return nil, fmt.Errorf("image is missing its color space")
+			return f, fmt.Errorf("image is missing its color space")
 		}
 	default:
-		return nil, fmt.Errorf("unsupported image color space %s", kind)
+		return f, fmt.Errorf("unsupported image color space %s", kind)
 	}
+	return f, nil
+}
+
+func (p *pdf) raster(s *stream, b []byte, w, h, page int) (image.Image, error) {
+	f, err := p.rasterFormat(s, page)
+	if err != nil {
+		return nil, err
+	}
+	bits, channels, high, indexed, palette := f.bits, f.channels, f.high, f.indexed, f.palette
 	row := (w*channels*bits + 7) / 8
 	if h > len(b)/row {
 		return nil, fmt.Errorf("%w: truncated image", ErrInvalid)
@@ -329,19 +430,64 @@ func (p *pdf) raster(s *stream, b []byte, w, h, page int) (image.Image, error) {
 	return img, nil
 }
 
+// maskStream returns an image's soft mask, if any, after the checks that need
+// none of its data.
+func (p *pdf) maskStream(s *stream, w, h, page int) (*stream, int, int, error) {
+	sm, ok := p.resolve(s.dict["SMask"]).(*stream)
+	if !ok {
+		return nil, 0, 0, nil
+	}
+	mw, mh := integer(p.resolve(sm.dict["Width"])), integer(p.resolve(sm.dict["Height"]))
+	if mw < 1 || mh < 1 || mw > p.opts.Limits.ImagePixels/mh {
+		return nil, 0, 0, ErrLimit
+	}
+	if sm.dict["Matte"] != nil {
+		if mw != w || mh != h {
+			return nil, 0, 0, fmt.Errorf("matte soft mask dimensions must match the image")
+		}
+		p.warn("image-matte", page, "Soft-mask matte colors are not unblended; edge colors need visual review.")
+	}
+	return sm, mw, mh, nil
+}
+
+// checkSoftMask is softMask without decoding the mask (see checkImage).
+func (p *pdf) checkSoftMask(s *stream, w, h, page int) error {
+	sm, mw, mh, err := p.maskStream(s, w, h, page)
+	if err != nil {
+		return err
+	}
+	if sm != nil {
+		bits := integer(p.resolve(sm.dict["BitsPerComponent"]))
+		if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 {
+			return fmt.Errorf("unsupported soft mask bit depth %d", bits)
+		}
+		kind, packed, e := p.imageFilter(sm)
+		if e != nil {
+			return e
+		}
+		switch kind {
+		case "":
+			if !packed && mh > len(sm.raw)/((mw*bits+7)/8) {
+				return ErrInvalid
+			}
+		case "CCITTFaxDecode", "CCF", "DCTDecode", "DCT":
+		default:
+			return fmt.Errorf("unsupported soft mask encoding %s", kind)
+		}
+	}
+	if s.dict["Mask"] != nil {
+		p.warn("image-mask", page, "Color-key or explicit image masks are not applied.")
+	}
+	return nil
+}
+
 func (p *pdf) softMask(s *stream, img *image.NRGBA, page int) error {
 	w, h := img.Bounds().Dx(), img.Bounds().Dy()
-	if sm, ok := p.resolve(s.dict["SMask"]).(*stream); ok {
-		mw, mh := integer(p.resolve(sm.dict["Width"])), integer(p.resolve(sm.dict["Height"]))
-		if mw < 1 || mh < 1 || mw > p.opts.Limits.ImagePixels/mh {
-			return ErrLimit
-		}
-		if sm.dict["Matte"] != nil {
-			if mw != w || mh != h {
-				return fmt.Errorf("matte soft mask dimensions must match the image")
-			}
-			p.warn("image-matte", page, "Soft-mask matte colors are not unblended; edge colors need visual review.")
-		}
+	sm, mw, mh, err := p.maskStream(s, w, h, page)
+	if err != nil {
+		return err
+	}
+	if sm != nil {
 		alpha, err := p.maskSamples(sm, mw, mh)
 		if err != nil {
 			return err

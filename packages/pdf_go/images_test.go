@@ -2,6 +2,7 @@ package pdfextractor
 
 import (
 	"bytes"
+	"compress/zlib"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -68,9 +69,47 @@ func TestNoImageAssetsStillValidatesImages(t *testing.T) {
 	if id, err := p.image(&stream{dict: gray, raw: []byte{0, 128}}, 1); err != nil || id != "" || len(p.out.Assets) != 0 {
 		t.Fatalf("valid image: %q %v %d", id, err, len(p.out.Assets))
 	}
-	// An image the default path rejects must stay rejected, or text output
+	// An image the default path rejects must stay rejected, or the page
 	// would gain an image block that the default output does not have.
 	if _, err := p.image(&stream{dict: gray, raw: []byte{0}}, 1); err == nil {
 		t.Fatal("truncated image was accepted")
+	}
+}
+
+func TestNoImageAssetsAcceptsWhatDecodingAccepts(t *testing.T) {
+	var flate bytes.Buffer
+	z := zlib.NewWriter(&flate)
+	z.Write([]byte{0x55, 0xaa})
+	z.Close()
+	with := func(d dict, extra dict) dict {
+		out := dict{"Width": float64(8), "Height": float64(2), "BitsPerComponent": float64(1), "ColorSpace": name("DeviceGray")}
+		for k, v := range d {
+			out[k] = v
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out
+	}
+	cases := map[string]*stream{
+		"flate":       {with(dict{"Filter": name("FlateDecode")}, nil), flate.Bytes()},
+		"stencil":     {with(dict{"ImageMask": true}, dict{"ColorSpace": nil}), []byte{1, 2}},
+		"jbig2":       {with(dict{"Filter": name("JBIG2Decode")}, nil), []byte{1, 2}},
+		"jpx":         {with(dict{"Filter": name("JPXDecode")}, nil), []byte{1, 2}},
+		"bad jpeg":    {with(dict{"Filter": name("DCTDecode")}, nil), []byte{1, 2}},
+		"chain":       {with(dict{"Filter": array{name("JBIG2Decode"), name("FlateDecode")}}, nil), []byte{1, 2}},
+		"bit depth":   {with(dict{"BitsPerComponent": float64(3)}, nil), []byte{1, 2, 3}},
+		"color space": {with(dict{"ColorSpace": name("Lab")}, nil), []byte{1, 2}},
+		"fax size":    {with(dict{"Filter": name("CCITTFaxDecode"), "DecodeParms": dict{"Columns": float64(9)}}, nil), []byte{1, 2}},
+		"bad mask":    {with(dict{"SMask": &stream{dict{"Width": float64(1), "Height": float64(1), "BitsPerComponent": float64(8), "Filter": name("JBIG2Decode")}, []byte{0}}}, nil), []byte{1, 2}},
+	}
+	for label, s := range cases {
+		decoding, _ := openPDF(simplePDF(""), Options{}.normalized())
+		checking, _ := openPDF(simplePDF(""), Options{NoImageAssets: true}.normalized())
+		_, want := decoding.image(s, 1)
+		_, got := checking.image(s, 1)
+		if (want == nil) != (got == nil) {
+			t.Errorf("%s: decoding error %v, checking error %v", label, want, got)
+		}
 	}
 }

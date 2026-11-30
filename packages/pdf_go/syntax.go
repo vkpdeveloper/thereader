@@ -272,6 +272,96 @@ func (l *lexer) value(depth int) any {
 	return nil
 }
 
+var pow10 = [...]float64{1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15}
+
+// number reads a plain decimal token ("12.6", "-.035", "0") without
+// allocating. With at most 15 digits, the integer mantissa and the power of
+// ten are exact float64 values, so the one correctly rounded division gives
+// exactly what strconv.ParseFloat gives. Anything else, including a whole
+// number starting an "id gen R" reference, is left to value.
+func (l *lexer) number() (float64, bool) {
+	b := l.b
+	i := l.pos
+	negative := false
+	if i < len(b) && (b[i] == '-' || b[i] == '+') {
+		negative = b[i] == '-'
+		i++
+	}
+	var mantissa uint64
+	digits, fraction := 0, 0
+	dot := false
+	for ; i < len(b) && !delimiter(b[i]); i++ {
+		c := b[i]
+		switch {
+		case c >= '0' && c <= '9' && digits < 15:
+			mantissa = mantissa*10 + uint64(c-'0')
+			digits++
+			if dot {
+				fraction++
+			}
+		case c == '.' && !dot:
+			dot = true
+		default:
+			return 0, false
+		}
+	}
+	if digits == 0 {
+		return 0, false
+	}
+	v := float64(mantissa) / pow10[fraction]
+	if negative {
+		v = -v
+	}
+	if v >= 0 && v == math.Trunc(v) && l.mayContinue(i) {
+		// value's reference lookahead, without strconv.
+		after := l.pos
+		l.pos = i
+		gen := l.token()
+		reference := false
+		if g, ok := smallUint(gen); ok && g <= 65535 {
+			reference = string(l.token()) == "R"
+		}
+		if reference {
+			l.pos = after
+			return 0, false
+		}
+	}
+	l.nodes++
+	if l.nodes > 2000000 {
+		l.err = ErrLimit
+	}
+	l.pos = i
+	return v, true
+}
+
+// mayContinue reports whether the token after position i could be the
+// generation number of a reference (or is hidden behind a comment).
+func (l *lexer) mayContinue(i int) bool {
+	for i < len(l.b) && white(l.b[i]) {
+		i++
+	}
+	return i < len(l.b) && (l.b[i] >= '0' && l.b[i] <= '9' || l.b[i] == '+' || l.b[i] == '-' || l.b[i] == '%')
+}
+
+// smallUint parses what strconv.Atoi accepts as a non-negative number, with
+// any value above 65535 reported as 65536.
+func smallUint(b []byte) (int, bool) {
+	if len(b) > 0 && (b[0] == '+' || b[0] == '-') {
+		b = b[1:]
+	}
+	if len(b) == 0 {
+		return 0, false
+	}
+	n := 0
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = min(n*10+int(c-'0'), 65536)
+	}
+	return n, true
+}
+
 func number(v any) float64    { n, _ := v.(float64); return n }
 func integer(v any) int       { return int(number(v)) }
 func named(v any) string      { s, _ := v.(name); return string(s) }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -37,22 +38,28 @@ func run() error {
 	if *repeats < 1 || *repeats > 10000 {
 		return fmt.Errorf("repeat must be between 1 and 10000")
 	}
-	var r io.Reader = os.Stdin
+	in := os.Stdin
 	if flag.Arg(0) != "-" {
 		f, e := os.Open(flag.Arg(0))
 		if e != nil {
 			return e
 		}
 		defer f.Close()
-		r = f
+		in = f
 	}
-	data, e := io.ReadAll(io.LimitReader(r, (64<<20)+1))
-	if e != nil {
+	// Reading into a buffer of the file's size avoids growing it repeatedly.
+	var input bytes.Buffer
+	if st, e := in.Stat(); e == nil && st.Mode().IsRegular() && st.Size() <= 64<<20 {
+		input.Grow(int(st.Size()) + bytes.MinRead)
+	}
+	if _, e := input.ReadFrom(io.LimitReader(in, (64<<20)+1)); e != nil {
 		return e
 	}
+	data := input.Bytes()
 	if len(data) > 64<<20 {
 		return pdf.ErrLimit
 	}
+	var e error
 	var doc *pdf.Document
 	times := make([]float64, 0, *repeats)
 	for n := 0; n < *repeats; n++ {
@@ -77,7 +84,10 @@ func run() error {
 	case "text":
 		for _, p := range doc.Pages {
 			for _, b := range p.Blocks {
-				output = append(output, []byte(b.Text+"\n")...)
+				// Image blocks have no text; they would only print blank lines.
+				if b.Text != "" {
+					output = append(output, b.Text+"\n"...)
+				}
 				for _, row := range b.Rows {
 					for _, cell := range row {
 						output = append(output, []byte(cell+" ")...)

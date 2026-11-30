@@ -47,7 +47,7 @@ func (p *pdf) positionedAsset(pc *pageContent, spans []span, paths []vectorPath,
 		}
 	}
 	for _, s := range spans {
-		if s.font == nil || s.encoded == "" {
+		if s.font == nil || s.graphics == nil || s.graphics.encoded == "" {
 			continue
 		}
 		f := s.font
@@ -55,7 +55,7 @@ func (p *pdf) positionedAsset(pc *pageContent, spans []span, paths []vectorPath,
 		transform := g.ctm.mul(g.tm)
 		offset := 0.0
 		program := p.fontProgram(f, pc.page.Number)
-		for raw := s.encoded; len(raw) > 0; {
+		for raw := g.encoded; len(raw) > 0; {
 			if p.check() != nil {
 				return "", box
 			}

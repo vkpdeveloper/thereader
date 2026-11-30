@@ -1,5 +1,7 @@
 package pdfextractor
 
+import "math"
+
 // Type 3 path and monochrome bitmap glyphs use bounded PDF drawing operators.
 // Colored, text-containing and resource-dependent procedures report a warning.
 func type3Outline(c *charstring, b []byte) error {
@@ -105,4 +107,19 @@ func type3Outline(c *charstring, b []byte) error {
 	}
 	c.close()
 	return l.err
+}
+
+func nums(a array, n int) ([]float64, bool) {
+	if len(a) != n {
+		return nil, false
+	}
+	v := make([]float64, n)
+	for i, x := range a {
+		f, ok := x.(float64)
+		if !ok || math.Abs(f) > 1e8 {
+			return nil, false
+		}
+		v[i] = f
+	}
+	return v, true
 }

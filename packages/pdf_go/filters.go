@@ -19,6 +19,58 @@ func boundedRead(r io.Reader, limit int) ([]byte, error) {
 	}
 	return b, e
 }
+
+// inflate decodes zlib data with one decompressor per document: a new one
+// allocates and clears a 32 KiB window, for every content stream and font map.
+func (p *pdf) inflate(b []byte, limit int) ([]byte, error) {
+	p.zsource.Reset(b)
+	if p.zlib == nil {
+		r, e := zlib.NewReader(&p.zsource)
+		if e != nil {
+			return nil, e
+		}
+		p.zlib = r
+	} else if e := p.zlib.(zlib.Resetter).Reset(&p.zsource, nil); e != nil {
+		return nil, e
+	}
+	return p.readAll(p.zlib, limit)
+}
+
+// readAll is boundedRead through a scratch buffer kept by the document, so
+// the result is allocated once, at its final size.
+func (p *pdf) readAll(r io.Reader, limit int) ([]byte, error) {
+	if limit < 0 {
+		return nil, ErrLimit
+	}
+	limited := io.LimitedReader{R: r, N: int64(limit) + 1}
+	b := p.scratch[:0]
+	var e error
+	for e == nil {
+		if len(b) == cap(b) {
+			b = append(b, 0)[:len(b)]
+		}
+		var n int
+		n, e = limited.Read(b[len(b):cap(b)])
+		b = b[:len(b)+n]
+	}
+	if cap(b) <= 4<<20 { // a rare huge image is not worth keeping a buffer for
+		p.scratch = b
+	}
+	if len(b) > limit {
+		return nil, ErrLimit
+	}
+	if e != io.EOF {
+		return nil, e
+	}
+	return bytes.Clone(b), nil
+}
+
+// The filters decodeFilters decodes, and the image filters it leaves to the caller.
+var (
+	generalFilters = map[string]bool{"FlateDecode": true, "Fl": true, "ASCII85Decode": true, "A85": true, "ASCIIHexDecode": true, "AHx": true, "RunLengthDecode": true, "RL": true, "LZWDecode": true, "LZW": true}
+	imageFilters   = map[string]bool{"DCTDecode": true, "DCT": true, "JPXDecode": true, "CCITTFaxDecode": true, "CCF": true, "JBIG2Decode": true}
+)
+
 func (p *pdf) decode(s *stream) ([]byte, error) {
 	if b, ok := p.decoded[s]; ok {
 		return b, nil
@@ -56,16 +108,11 @@ func (p *pdf) decodeFilters(s *stream, all bool) ([]byte, string, error) {
 		var err error
 		switch kind {
 		case "FlateDecode", "Fl":
-			r, e := zlib.NewReader(bytes.NewReader(b))
-			if e != nil {
-				return nil, "", e
-			}
-			b, err = boundedRead(r, limit)
-			r.Close()
+			b, err = p.inflate(b, limit)
 		case "ASCII85Decode", "A85":
 			b = bytes.TrimSpace(b)
 			b = bytes.TrimSuffix(b, []byte("~>"))
-			b, err = boundedRead(ascii85.NewDecoder(bytes.NewReader(b)), limit)
+			b, err = p.readAll(ascii85.NewDecoder(bytes.NewReader(b)), limit)
 		case "ASCIIHexDecode", "AHx":
 			h := make([]byte, 0, len(b))
 			for _, c := range b {
@@ -95,7 +142,7 @@ func (p *pdf) decodeFilters(s *stream, all bool) ([]byte, string, error) {
 				return nil, "", ErrInvalid
 			}
 			b, err = lzwDecode(b, limit, early)
-		case "DCTDecode", "DCT", "JPXDecode", "CCITTFaxDecode", "CCF", "JBIG2Decode":
+		case "DCTDecode", "DCT", "JPXDecode", "CCITTFaxDecode", "CCF", "JBIG2Decode": // imageFilters
 			if i != len(filters)-1 {
 				return nil, "", fmt.Errorf("unsupported image filter chain")
 			}

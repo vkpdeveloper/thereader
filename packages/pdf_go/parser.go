@@ -3,6 +3,7 @@ package pdfextractor
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"strconv"
 )
 
@@ -17,6 +18,7 @@ type pdf struct {
 	objstreams                         map[int]bool
 	trailer                            dict
 	fonts                              map[ref]*font
+	cmaps                              map[string]toUnicode // by decoded bytes
 	assetIDs                           map[*stream]string
 	assetNames                         map[string]bool
 	assetBytes, outlineBytes           int
@@ -24,6 +26,16 @@ type pdf struct {
 	err                                error
 	out                                *Document
 	warned                             map[string]bool
+	// Reused by interpreter.show: the text of the current string, and the
+	// unused rest of the latest block of the graphics states spans keep.
+	text   []byte
+	states []graphics
+	// Reused by Extract to collect each page's spans.
+	spanBuffer []span
+	// Reused by inflate and readAll.
+	zlib    io.ReadCloser
+	zsource bytes.Reader
+	scratch []byte
 }
 
 func openPDF(data []byte, opts Options) (*pdf, error) {
@@ -37,7 +49,7 @@ func openPDF(data []byte, opts Options) (*pdf, error) {
 	if !bytes.Contains(head, []byte("%PDF-")) {
 		return nil, fmt.Errorf("%w: missing PDF header", ErrInvalid)
 	}
-	p := &pdf{data: data, opts: opts, xref: map[int]xentry{}, objects: map[ref]any{}, loading: map[ref]bool{}, decoded: map[*stream][]byte{}, objstreams: map[int]bool{}, fonts: map[ref]*font{}, assetIDs: map[*stream]string{}, warned: map[string]bool{}, out: &Document{Engine: "PDF Extractor", Version: Version, Complete: true, Pages: []Page{}, Assets: []Asset{}, Outline: []Outline{}, Warnings: []Warning{}}}
+	p := &pdf{data: data, opts: opts, xref: map[int]xentry{}, objects: map[ref]any{}, loading: map[ref]bool{}, decoded: map[*stream][]byte{}, objstreams: map[int]bool{}, fonts: map[ref]*font{}, cmaps: map[string]toUnicode{}, assetIDs: map[*stream]string{}, warned: map[string]bool{}, out: &Document{Engine: "PDF Extractor", Version: Version, Complete: true, Pages: []Page{}, Assets: []Asset{}, Outline: []Outline{}, Warnings: []Warning{}}}
 	start := bytes.LastIndex(data, []byte("startxref"))
 	if start < 0 {
 		return nil, fmt.Errorf("%w: missing startxref", ErrInvalid)

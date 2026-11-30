@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -60,7 +61,24 @@ func decodeTextString(b []byte) string {
 	return out.String()
 }
 
+// Every font starts from one of three base encodings, built once.
+var (
+	winAnsiEncoding  = sync.OnceValue(func() [256]string { return makeBaseEncoding("WinAnsiEncoding") })
+	macRomanEncoding = sync.OnceValue(func() [256]string { return makeBaseEncoding("MacRomanEncoding") })
+	standardEncoding = sync.OnceValue(func() [256]string { return makeBaseEncoding("") })
+)
+
 func baseEncoding(kind string) [256]string {
+	switch kind {
+	case "WinAnsiEncoding":
+		return winAnsiEncoding()
+	case "MacRomanEncoding":
+		return macRomanEncoding()
+	}
+	return standardEncoding()
+}
+
+func makeBaseEncoding(kind string) [256]string {
 	var e [256]string
 	for i := 32; i < 127; i++ {
 		e[i] = string(rune(i))
@@ -283,7 +301,15 @@ func (p *pdf) font(v any, page int) *font {
 			}
 			p.warn("font-unicode", page, e.Error())
 		} else {
-			f.unicode, e = parseCMap(b)
+			// The pages of an OCR-layered scan each declare an identical
+			// 65,536-code map; parse each distinct map once.
+			var ok bool
+			if f.unicode, ok = p.cmaps[string(b)]; !ok {
+				f.unicode, e = parseCMap(b)
+				if e == nil {
+					p.cmaps[string(b)] = f.unicode
+				}
+			}
 			if e != nil {
 				if errors.Is(e, ErrLimit) {
 					p.err = e
@@ -568,14 +594,14 @@ func (f *font) width(code uint32, text string) float64 {
 	// Base-14 fonts may omit Widths. These metrics are only positioning hints;
 	// character recovery always uses character codes and ToUnicode.
 	if len(text) == 1 {
-		switch {
-		case text == " ":
+		switch c := text[0]; {
+		case c == ' ':
 			return 278
-		case strings.Contains("ilI.,'!:;|", text):
+		case strings.IndexByte("ilI.,'!:;|", c) >= 0:
 			return 250
-		case strings.Contains("mwMW@", text):
+		case strings.IndexByte("mwMW@", c) >= 0:
 			return 800
-		case text[0] >= 'A' && text[0] <= 'Z':
+		case c >= 'A' && c <= 'Z':
 			return 667
 		}
 	}
