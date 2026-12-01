@@ -83,6 +83,12 @@ type pageContent struct {
 	// scanned is set when an image XObject covers most of the page, even one
 	// whose encoding cannot be decoded. It gates the OCR text-layer cleanup.
 	scanned bool
+	// scan is that image and the page area it fills, kept for ReadPixels.
+	scan    *stream
+	scanBox Rect
+	// scanUpright is set when the image is drawn unrotated and unflipped,
+	// the only placement ReadPixels maps word boxes into.
+	scanUpright bool
 }
 
 // graphics is the part of the graphics state a span keeps: what redrawing
@@ -652,6 +658,8 @@ func (i *interpreter) xobject(key string) error {
 	if named(s.dict["Subtype"]) == "Image" {
 		if r := i.g.ctm.rect(0, 0, 1, 1); r.W*r.H > i.page.page.Width*i.page.page.Height/2 {
 			i.page.scanned = true
+			m := i.g.ctm
+			i.page.scan, i.page.scanBox, i.page.scanUpright = s, r, m[1] == 0 && m[2] == 0 && m[0] > 0 && m[3] < 0
 		}
 		id, e := i.p.image(s, i.page.page.Number)
 		if e != nil {

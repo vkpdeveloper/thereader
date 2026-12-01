@@ -187,6 +187,9 @@ func Extract(data []byte, options Options) (*Document, error) {
 		return nil, fmt.Errorf("%w: no pages", ErrInvalid)
 	}
 	fixOCRLayer(pages)
+	if p.opts.ReadPixels {
+		p.readPixels(pages)
+	}
 	if !p.opts.KeepArtifacts {
 		cleanMargins(pages)
 	}

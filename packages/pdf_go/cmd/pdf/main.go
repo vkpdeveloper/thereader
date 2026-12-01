@@ -31,6 +31,7 @@ func run() error {
 	out := flag.String("out", "", "output file (stdout if omitted); Markdown assets go beside it")
 	repeats := flag.Int("repeat", 1, "repeat the complete in-memory extraction, emit JSON timing samples on stderr")
 	keep := flag.Bool("keep-artifacts", false, "retain marked artifacts and repeating margins")
+	pixels := flag.Bool("read-pixels", false, "reread doubtful words of a scan's OCR layer from the page image (slower)")
 	flag.Parse()
 	if flag.NArg() != 1 {
 		return fmt.Errorf("usage: pdf [-format markdown|json|epub|text] [-out file] input.pdf")
@@ -65,7 +66,7 @@ func run() error {
 	for n := 0; n < *repeats; n++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		started := time.Now()
-		doc, e = pdf.Extract(data, pdf.Options{Context: ctx, KeepArtifacts: *keep, NoImageAssets: *format == "text"})
+		doc, e = pdf.Extract(data, pdf.Options{Context: ctx, KeepArtifacts: *keep, NoImageAssets: *format == "text", ReadPixels: *pixels})
 		elapsed := time.Since(started)
 		cancel()
 		if e != nil {
