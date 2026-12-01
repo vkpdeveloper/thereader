@@ -26,8 +26,14 @@ type lexer struct {
 	nodes int
 }
 
-func white(b byte) bool     { return b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 }
-func delimiter(b byte) bool { return white(b) || bytes.IndexByte([]byte("()<>[]{}/%"), b) >= 0 }
+func white(b byte) bool { return b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 }
+func delimiter(b byte) bool {
+	switch b {
+	case '(', ')', '<', '>', '[', ']', '{', '}', '/', '%':
+		return true
+	}
+	return white(b)
+}
 func (l *lexer) fail(s string) {
 	if l.err == nil {
 		l.err = fmt.Errorf("%w at byte %d: %s", ErrInvalid, l.pos, s)
@@ -48,13 +54,16 @@ func (l *lexer) skip() {
 		break
 	}
 }
-func (l *lexer) word() string {
+func (l *lexer) word() string { return string(l.token()) }
+
+// token is word without the string allocation, for tokens that are only compared.
+func (l *lexer) token() []byte {
 	l.skip()
 	start := l.pos
 	for l.pos < len(l.b) && !delimiter(l.b[l.pos]) {
 		l.pos++
 	}
-	return string(l.b[start:l.pos])
+	return l.b[start:l.pos]
 }
 func (l *lexer) value(depth int) any {
 	if l.err != nil {
@@ -96,6 +105,12 @@ func (l *lexer) value(depth int) any {
 		return name(out)
 	case '(':
 		l.pos++
+		// Most strings have no escapes, nesting or line ends to rewrite.
+		if end := bytes.IndexAny(l.b[l.pos:], "()\\\r"); end >= 0 && l.b[l.pos+end] == ')' {
+			s := literal(l.b[l.pos : l.pos+end])
+			l.pos += end + 1
+			return s
+		}
 		nesting := 1
 		out := make([]byte, 0, 64)
 		for l.pos < len(l.b) {
@@ -214,12 +229,12 @@ func (l *lexer) value(depth int) any {
 			}
 		}
 	default:
-		w := l.word()
-		if w == "" {
+		w := l.token()
+		if len(w) == 0 {
 			l.fail("unexpected delimiter")
 			return nil
 		}
-		switch w {
+		switch string(w) {
 		case "true":
 			return true
 		case "false":
@@ -231,17 +246,22 @@ func (l *lexer) value(depth int) any {
 		if !numeric {
 			return keyword(w)
 		}
-		if v, e := strconv.ParseFloat(w, 64); e == nil {
+		if v, e := strconv.ParseFloat(string(w), 64); e == nil {
 			if math.IsInf(v, 0) || math.IsNaN(v) || math.Abs(v) > 1e15 {
 				l.fail("invalid number")
 				return nil
 			}
+			// Every whole number might start an "id gen R" reference. Content
+			// streams are mostly numbers followed by operators, so the lookahead
+			// skips Atoi, whose error allocates, when it cannot succeed.
 			if v >= 0 && v == math.Trunc(v) {
 				saved := l.pos
-				w2 := l.word()
-				g, e := strconv.Atoi(w2)
-				if e == nil && g >= 0 && g <= 65535 && l.word() == "R" {
-					return ref{int(v), g}
+				w2 := l.token()
+				if len(w2) > 0 && (w2[0] >= '0' && w2[0] <= '9' || w2[0] == '+' || w2[0] == '-') {
+					g, e := strconv.Atoi(string(w2))
+					if e == nil && g >= 0 && g <= 65535 && string(l.token()) == "R" {
+						return ref{int(v), g}
+					}
 				}
 				l.pos = saved
 			}
@@ -250,6 +270,96 @@ func (l *lexer) value(depth int) any {
 		return keyword(w)
 	}
 	return nil
+}
+
+var pow10 = [...]float64{1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15}
+
+// number reads a plain decimal token ("12.6", "-.035", "0") without
+// allocating. With at most 15 digits, the integer mantissa and the power of
+// ten are exact float64 values, so the one correctly rounded division gives
+// exactly what strconv.ParseFloat gives. Anything else, including a whole
+// number starting an "id gen R" reference, is left to value.
+func (l *lexer) number() (float64, bool) {
+	b := l.b
+	i := l.pos
+	negative := false
+	if i < len(b) && (b[i] == '-' || b[i] == '+') {
+		negative = b[i] == '-'
+		i++
+	}
+	var mantissa uint64
+	digits, fraction := 0, 0
+	dot := false
+	for ; i < len(b) && !delimiter(b[i]); i++ {
+		c := b[i]
+		switch {
+		case c >= '0' && c <= '9' && digits < 15:
+			mantissa = mantissa*10 + uint64(c-'0')
+			digits++
+			if dot {
+				fraction++
+			}
+		case c == '.' && !dot:
+			dot = true
+		default:
+			return 0, false
+		}
+	}
+	if digits == 0 {
+		return 0, false
+	}
+	v := float64(mantissa) / pow10[fraction]
+	if negative {
+		v = -v
+	}
+	if v >= 0 && v == math.Trunc(v) && l.mayContinue(i) {
+		// value's reference lookahead, without strconv.
+		after := l.pos
+		l.pos = i
+		gen := l.token()
+		reference := false
+		if g, ok := smallUint(gen); ok && g <= 65535 {
+			reference = string(l.token()) == "R"
+		}
+		if reference {
+			l.pos = after
+			return 0, false
+		}
+	}
+	l.nodes++
+	if l.nodes > 2000000 {
+		l.err = ErrLimit
+	}
+	l.pos = i
+	return v, true
+}
+
+// mayContinue reports whether the token after position i could be the
+// generation number of a reference (or is hidden behind a comment).
+func (l *lexer) mayContinue(i int) bool {
+	for i < len(l.b) && white(l.b[i]) {
+		i++
+	}
+	return i < len(l.b) && (l.b[i] >= '0' && l.b[i] <= '9' || l.b[i] == '+' || l.b[i] == '-' || l.b[i] == '%')
+}
+
+// smallUint parses what strconv.Atoi accepts as a non-negative number, with
+// any value above 65535 reported as 65536.
+func smallUint(b []byte) (int, bool) {
+	if len(b) > 0 && (b[0] == '+' || b[0] == '-') {
+		b = b[1:]
+	}
+	if len(b) == 0 {
+		return 0, false
+	}
+	n := 0
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = min(n*10+int(c-'0'), 65536)
+	}
+	return n, true
 }
 
 func number(v any) float64    { n, _ := v.(float64); return n }

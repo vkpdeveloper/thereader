@@ -1,6 +1,7 @@
 package pdfextractor
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -128,16 +129,21 @@ func Extract(data []byte, options Options) (*Document, error) {
 		default:
 			return fmt.Errorf("%w: invalid page rotation", ErrInvalid)
 		}
-		pc := &pageContent{page: Page{Number: len(pages) + 1, Width: w, Height: h, Blocks: []Block{}}, id: r, tags: tags[r.id], alt: alts[r.id]}
+		pc := &pageContent{page: Page{Number: len(pages) + 1, Width: w, Height: h, Blocks: []Block{}}, id: r, tags: tags[r.id], alt: alts[r.id], spans: p.spanBuffer[:0]}
 		if number(d["UserUnit"]) > 1 {
 			p.warn("user-unit", pc.page.Number, "Page coordinates use unscaled PDF user units.")
 		}
-		i := interpreter{p: p, page: pc, g: graphics{ctm: base, tm: identity, tl: identity, scale: 1, fill: "#000000", stroke: "#000000", lineWidth: 1}, resources: p.dict(props["Resources"]), active: map[*stream]bool{}}
+		i := interpreter{p: p, page: pc, g: gstate{graphics: graphics{ctm: base, tm: identity, scale: 1, fill: "#000000"}, tl: identity, stroke: "#000000", lineWidth: 1}, resources: p.dict(props["Resources"]), active: map[*stream]bool{}}
 		contents := p.resolve(d["Contents"])
 		streams := asArray(contents)
 		if s, ok := contents.(*stream); ok {
 			streams = array{s}
 		}
+		// A page's content streams form one stream, and some OCR producers
+		// split it inside a token sequence (an operand dictionary begins in one
+		// stream and ends in the next). Running each part on its own would lose
+		// the rest of both parts, so they run as one, separated by whitespace.
+		var content [][]byte
 		for _, v := range streams {
 			s, ok := p.resolve(v).(*stream)
 			if !ok {
@@ -145,16 +151,30 @@ func Extract(data []byte, options Options) (*Document, error) {
 				continue
 			}
 			b, e := p.decode(s)
-			if e == nil {
-				e = i.run(b)
-			}
 			if e != nil {
+				if errors.Is(e, ErrLimit) || p.opts.Context.Err() != nil {
+					return e
+				}
+				p.warn("content-stream", pc.page.Number, e.Error())
+				continue
+			}
+			content = append(content, b)
+		}
+		if len(content) > 0 {
+			b := content[0]
+			if len(content) > 1 {
+				b = bytes.Join(content, []byte{'\n'})
+			}
+			if e := i.run(b); e != nil {
 				if errors.Is(e, ErrLimit) || p.opts.Context.Err() != nil {
 					return e
 				}
 				p.warn("content-stream", pc.page.Number, e.Error())
 			}
 		}
+		// Spans collect in a buffer reused across pages; deduplicateSpans
+		// copies them out, so a page's spans are allocated once.
+		p.spanBuffer = pc.spans[:0]
 		pc.spans = deduplicateSpans(pc.spans)
 		p.pageLinks(pc, d, base)
 		pages = append(pages, pc)
@@ -165,6 +185,10 @@ func Extract(data []byte, options Options) (*Document, error) {
 	}
 	if len(pages) == 0 {
 		return nil, fmt.Errorf("%w: no pages", ErrInvalid)
+	}
+	fixOCRLayer(pages)
+	if p.opts.ReadPixels {
+		p.readPixels(pages)
 	}
 	if !p.opts.KeepArtifacts {
 		cleanMargins(pages)

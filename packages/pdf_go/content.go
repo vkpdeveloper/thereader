@@ -1,10 +1,12 @@
 package pdfextractor
 
 import (
+	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -31,16 +33,14 @@ func (a matrix) point(x, y float64) (float64, float64) {
 }
 func translation(x, y float64) matrix { return matrix{1, 0, 0, 1, x, y} }
 func (a matrix) rect(x, y, w, h float64) Rect {
-	x1, y1 := a.point(x, y)
-	x2, y2 := x1, y1
-	for _, pt := range [][2]float64{{x + w, y}, {x, y + h}, {x + w, y + h}} {
-		xx, yy := a.point(pt[0], pt[1])
-		x1 = math.Min(x1, xx)
-		x2 = math.Max(x2, xx)
-		y1 = math.Min(y1, yy)
-		y2 = math.Max(y2, yy)
-	}
-	return Rect{x1, y1, x2 - x1, y2 - y1}
+	// The built-in min and max treat NaN and signed zeros as math.Min and
+	// math.Max do, and are much faster.
+	ax, ay := a.point(x, y)
+	bx, by := a.point(x+w, y)
+	cx, cy := a.point(x, y+h)
+	dx, dy := a.point(x+w, y+h)
+	x1, y1 := min(ax, bx, cx, dx), min(ay, by, cy, dy)
+	return Rect{x1, y1, max(ax, bx, cx, dx) - x1, max(ay, by, cy, dy) - y1}
 }
 func union(a, b Rect) Rect {
 	x := math.Min(a.X, b.X)
@@ -57,12 +57,12 @@ type span struct {
 	size               float64
 	bold, italic, mono bool
 	link, role         string
-	mcid               int
 	baseline           float64
 	script             string
 	font               *font
-	encoded            string
-	graphics           graphics
+	// A pointer keeps span small: layout copies spans by value several times,
+	// while only math rendering and the OCR-layer checks read the state.
+	graphics *graphics
 }
 type ruling struct{ x1, y1, x2, y2 float64 }
 type vectorPath struct {
@@ -80,14 +80,34 @@ type pageContent struct {
 	paths   []vectorPath
 	pathBox Rect
 	hasPath bool
+	// scanned is set when an image XObject covers most of the page, even one
+	// whose encoding cannot be decoded. It gates the OCR text-layer cleanup.
+	scanned bool
+	// scan is that image and the page area it fills, kept for ReadPixels.
+	scan    *stream
+	scanBox Rect
+	// scanUpright is set when the image is drawn unrotated and unflipped,
+	// the only placement ReadPixels maps word boxes into.
+	scanUpright bool
 }
+
+// graphics is the part of the graphics state a span keeps: what redrawing
+// its glyphs needs (see math.go), and the render mode, 3 for invisible OCR text.
 type graphics struct {
-	ctm, tm, tl                                      matrix
-	font                                             *font
-	size, charSpace, wordSpace, scale, leading, rise float64
-	mode                                             int
-	fill, stroke                                     string
-	lineWidth                                        float64
+	ctm, tm                                 matrix
+	size, charSpace, wordSpace, scale, rise float64
+	mode                                    int
+	fill                                    string
+	encoded                                 string // the shown character codes
+}
+
+// gstate is the interpreter's complete graphics and text state.
+type gstate struct {
+	graphics
+	tl                 matrix
+	font               *font
+	leading, lineWidth float64
+	stroke             string
 }
 type marked struct {
 	role, actual, alt string
@@ -98,8 +118,8 @@ type marked struct {
 type interpreter struct {
 	p                      *pdf
 	page                   *pageContent
-	g                      graphics
-	stack                  []graphics
+	g                      gstate
+	stack                  []gstate
 	marks                  []marked
 	path                   strings.Builder
 	pathBox                Rect
@@ -111,57 +131,188 @@ type interpreter struct {
 	active                 map[*stream]bool
 }
 
+// operand is a content-stream operand. Numbers, most operands by far, stay
+// unboxed; any other value is what lexer.value returns.
+type operand struct {
+	value any
+	num   float64
+	isNum bool
+}
+
+func (o operand) number() float64 {
+	if o.isNum {
+		return o.num
+	}
+	return number(o.value)
+}
+
+// operandNums returns n numeric operands, like nums for an array.
+func operandNums(a []operand, n int) ([6]float64, bool) {
+	var v [6]float64
+	if len(a) != n {
+		return v, false
+	}
+	for i, x := range a {
+		if !x.isNum || math.Abs(x.num) > 1e8 {
+			return v, false
+		}
+		v[i] = x.num
+	}
+	return v, true
+}
+
+// operator reads one of the common operators without allocating. Others
+// are left to value, which allocates their name.
+func (l *lexer) operator() (string, bool) {
+	end := l.pos
+	for end < len(l.b) && !delimiter(l.b[end]) {
+		end++
+	}
+	op := commonOperator(l.b[l.pos:end])
+	if op == "" {
+		return "", false
+	}
+	l.nodes++
+	if l.nodes > 2000000 {
+		l.err = ErrLimit
+	}
+	l.pos = end
+	return op, true
+}
+
+// commonOperator returns b as a constant string if it is a frequent operator.
+// A switch is several times faster than a map here.
+func commonOperator(b []byte) string {
+	switch string(b) {
+	case "Tj":
+		return "Tj"
+	case "TJ":
+		return "TJ"
+	case "Tc":
+		return "Tc"
+	case "Tw":
+		return "Tw"
+	case "Tm":
+		return "Tm"
+	case "Td":
+		return "Td"
+	case "TD":
+		return "TD"
+	case "T*":
+		return "T*"
+	case "Tf":
+		return "Tf"
+	case "Tr":
+		return "Tr"
+	case "Tz":
+		return "Tz"
+	case "TL":
+		return "TL"
+	case "Ts":
+		return "Ts"
+	case "BT":
+		return "BT"
+	case "ET":
+		return "ET"
+	case "BDC":
+		return "BDC"
+	case "BMC":
+		return "BMC"
+	case "EMC":
+		return "EMC"
+	case "q":
+		return "q"
+	case "Q":
+		return "Q"
+	case "cm":
+		return "cm"
+	case "Do":
+		return "Do"
+	case "g":
+		return "g"
+	case "rg":
+		return "rg"
+	case "re":
+		return "re"
+	case "m":
+		return "m"
+	case "l":
+		return "l"
+	case "f":
+		return "f"
+	case "n":
+		return "n"
+	case "w":
+		return "w"
+	case "gs":
+		return "gs"
+	}
+	return ""
+}
+
 func (i *interpreter) run(data []byte) error {
 	if !i.g.ctm.valid() {
 		return ErrLimit
 	}
 	l := lexer{b: data}
-	args := make(array, 0, 12)
+	args := make([]operand, 0, 12)
 	for l.pos < len(data) && l.err == nil {
 		l.skip()
 		if l.pos == len(data) {
 			break
 		}
-		v := l.value(0)
-		op, ok := v.(keyword)
-		if !ok {
-			args = append(args, v)
-			if len(args) > 10000 {
+		// Numbers and operators take the fast paths; anything else, and any
+		// token they do not fully understand, is read by lexer.value.
+		var arg operand
+		if n, ok := l.number(); ok {
+			arg = operand{num: n, isNum: true}
+		} else if op, ok := l.operator(); ok {
+			i.p.operations++
+			if i.p.operations > i.p.opts.Limits.Operations {
 				return ErrLimit
 			}
-			continue
-		}
-		i.p.operations++
-		if i.p.operations > i.p.opts.Limits.Operations {
-			return ErrLimit
-		}
-		if i.p.operations%1024 == 0 {
-			if e := i.p.check(); e != nil {
+			if i.p.operations%1024 == 0 {
+				if e := i.p.check(); e != nil {
+					return e
+				}
+			}
+			if e := i.op(op, args, &l); e != nil {
 				return e
 			}
+			args = args[:0]
+			continue
+		} else {
+			v := l.value(0)
+			if op, ok := v.(keyword); ok {
+				i.p.operations++
+				if i.p.operations > i.p.opts.Limits.Operations {
+					return ErrLimit
+				}
+				if i.p.operations%1024 == 0 {
+					if e := i.p.check(); e != nil {
+						return e
+					}
+				}
+				if e := i.op(string(op), args, &l); e != nil {
+					return e
+				}
+				args = args[:0]
+				continue
+			}
+			if n, ok := v.(float64); ok {
+				arg = operand{num: n, isNum: true}
+			} else {
+				arg = operand{value: v}
+			}
 		}
-		if e := i.op(string(op), args, &l); e != nil {
-			return e
+		args = append(args, arg)
+		if len(args) > 10000 {
+			return ErrLimit
 		}
-		args = args[:0]
 	}
 	return l.err
 }
-func nums(a array, n int) ([]float64, bool) {
-	if len(a) != n {
-		return nil, false
-	}
-	v := make([]float64, n)
-	for i, x := range a {
-		f, ok := x.(float64)
-		if !ok || math.Abs(f) > 1e8 {
-			return nil, false
-		}
-		v[i] = f
-	}
-	return v, true
-}
-func (i *interpreter) op(op string, a array, l *lexer) error {
+func (i *interpreter) op(op string, a []operand, l *lexer) error {
 	g := &i.g
 	switch op {
 	case "q":
@@ -175,7 +326,7 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 			i.stack = i.stack[:len(i.stack)-1]
 		}
 	case "cm":
-		if n, ok := nums(a, 6); ok {
+		if n, ok := operandNums(a, 6); ok {
 			g.ctm = g.ctm.mul(matrix(n))
 			if !g.ctm.valid() {
 				return ErrLimit
@@ -187,16 +338,16 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 	case "ET":
 	case "Tf":
 		if len(a) == 2 {
-			g.font = i.p.font(i.p.dict(i.resources["Font"])[named(a[0])], i.page.page.Number)
-			g.size = number(a[1])
+			g.font = i.p.font(i.p.dict(i.resources["Font"])[named(a[0].value)], i.page.page.Number)
+			g.size = a[1].number()
 		}
 	case "Tm":
-		if n, ok := nums(a, 6); ok {
+		if n, ok := operandNums(a, 6); ok {
 			g.tm = matrix(n)
 			g.tl = g.tm
 		}
 	case "Td", "TD":
-		if n, ok := nums(a, 2); ok {
+		if n, ok := operandNums(a, 2); ok {
 			if op == "TD" {
 				g.leading = -n[1]
 			}
@@ -208,7 +359,7 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 		g.tm = g.tl
 	case "Tc", "Tw", "Tz", "TL", "Ts", "Tr":
 		if len(a) == 1 {
-			n := number(a[0])
+			n := a[0].number()
 			switch op {
 			case "Tc":
 				g.charSpace = n
@@ -226,25 +377,25 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 		}
 	case "Tj":
 		if len(a) == 1 {
-			if s, ok := a[0].(literal); ok {
+			if s, ok := a[0].value.(literal); ok {
 				return i.show(string(s))
 			}
 		}
 	case "'", "\"":
 		if op == "\"" && len(a) == 3 {
-			g.wordSpace = number(a[0])
-			g.charSpace = number(a[1])
+			g.wordSpace = a[0].number()
+			g.charSpace = a[1].number()
 		}
 		g.tl = g.tl.mul(translation(0, -g.leading))
 		g.tm = g.tl
 		if len(a) > 0 {
-			if s, ok := a[len(a)-1].(literal); ok {
+			if s, ok := a[len(a)-1].value.(literal); ok {
 				return i.show(string(s))
 			}
 		}
 	case "TJ":
 		if len(a) == 1 {
-			for _, v := range asArray(a[0]) {
+			for _, v := range asArray(a[0].value) {
 				if s, ok := v.(literal); ok {
 					if e := i.show(string(s)); e != nil {
 						return e
@@ -256,7 +407,7 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 		}
 	case "Do":
 		if len(a) == 1 {
-			return i.xobject(named(a[0]))
+			return i.xobject(named(a[0].value))
 		}
 	case "BMC", "BDC":
 		if len(i.marks) > 64 {
@@ -264,14 +415,14 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 		}
 		m := marked{start: len(i.page.spans), mcid: -1}
 		if len(a) > 0 {
-			m.role = named(a[0])
+			m.role = named(a[0].value)
 			m.artifact = m.role == "Artifact"
 		}
 		if len(i.marks) > 0 {
 			m.artifact = m.artifact || i.marks[len(i.marks)-1].artifact
 		}
 		if op == "BDC" && len(a) == 2 {
-			v := a[1]
+			v := a[1].value
 			if n, ok := v.(name); ok {
 				v = i.p.dict(i.resources["Properties"])[string(n)]
 			}
@@ -303,7 +454,7 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 		return i.inlineImage(l)
 	case "gs":
 		if len(a) == 1 {
-			d := i.p.dict(i.p.dict(i.resources["ExtGState"])[named(a[0])])
+			d := i.p.dict(i.p.dict(i.resources["ExtGState"])[named(a[0].value)])
 			if a := i.p.array(d["Font"]); len(a) == 2 {
 				g.font = i.p.font(a[0], i.page.page.Number)
 				g.size = number(a[1])
@@ -314,11 +465,11 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 		}
 	case "w":
 		if len(a) == 1 {
-			g.lineWidth = number(a[0])
+			g.lineWidth = a[0].number()
 		}
 	case "g", "G":
 		if len(a) == 1 {
-			c := rgb(number(a[0]), number(a[0]), number(a[0]))
+			c := rgb(a[0].number(), a[0].number(), a[0].number())
 			if op == "g" {
 				g.fill = c
 			} else {
@@ -326,7 +477,7 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 			}
 		}
 	case "rg", "RG":
-		if n, ok := nums(a, 3); ok {
+		if n, ok := operandNums(a, 3); ok {
 			c := rgb(n[0], n[1], n[2])
 			if op == "rg" {
 				g.fill = c
@@ -335,7 +486,7 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 			}
 		}
 	case "k", "K":
-		if n, ok := nums(a, 4); ok {
+		if n, ok := operandNums(a, 4); ok {
 			c := rgb((1-n[0])*(1-n[3]), (1-n[1])*(1-n[3]), (1-n[2])*(1-n[3]))
 			if op == "k" {
 				g.fill = c
@@ -344,7 +495,7 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 			}
 		}
 	case "m", "l":
-		if n, ok := nums(a, 2); ok {
+		if n, ok := operandNums(a, 2); ok {
 			x, y := g.ctm.point(n[0], n[1])
 			if op == "l" {
 				i.page.rules = append(i.page.rules, ruling{i.currentX, i.currentY, x, y})
@@ -356,7 +507,7 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 			i.currentX, i.currentY = x, y
 		}
 	case "c":
-		if n, ok := nums(a, 6); ok {
+		if n, ok := operandNums(a, 6); ok {
 			i.path.WriteString("C")
 			for j := 0; j < 6; j += 2 {
 				x, y := g.ctm.point(n[j], n[j+1])
@@ -366,7 +517,7 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 			}
 		}
 	case "v", "y":
-		if n, ok := nums(a, 4); ok {
+		if n, ok := operandNums(a, 4); ok {
 			x1, y1 := g.ctm.point(n[0], n[1])
 			x2, y2 := g.ctm.point(n[2], n[3])
 			c1x, c1y, c2x, c2y := i.currentX, i.currentY, x1, y1
@@ -379,7 +530,7 @@ func (i *interpreter) op(op string, a array, l *lexer) error {
 			i.currentX, i.currentY = x2, y2
 		}
 	case "re":
-		if n, ok := nums(a, 4); ok {
+		if n, ok := operandNums(a, 4); ok {
 			pts := [][2]float64{{n[0], n[1]}, {n[0] + n[2], n[1]}, {n[0] + n[2], n[1] + n[3]}, {n[0], n[1] + n[3]}}
 			var prev [2]float64
 			for j, pt := range pts {
@@ -432,7 +583,7 @@ func (i *interpreter) show(s string) error {
 	if g.size == 0 {
 		return nil
 	}
-	var text strings.Builder
+	text := i.p.text[:0]
 	width := 0.0
 	for len(s) > 0 {
 		u, code, n := g.font.glyph(s)
@@ -440,28 +591,27 @@ func (i *interpreter) show(s string) error {
 		if n == 1 && s[0] == ' ' {
 			width += g.wordSpace * g.scale
 		}
-		text.WriteString(u)
+		text = append(text, u...)
 		s = s[n:]
 	}
-	str := text.String()
+	i.p.text = text
 	transform := g.ctm.mul(g.tm)
-	saved := *g
+	tm := g.tm // the span keeps the state before this advance
 	box := transform.rect(0, g.rise-g.size*0.22, width, g.size)
 	g.tm = g.tm.mul(translation(width, 0))
-	if str == "" {
+	if len(text) == 0 {
 		return nil
 	}
 	role := ""
-	mcid := -1
 	artifact := false
 	if len(i.marks) > 0 {
 		m := i.marks[len(i.marks)-1]
-		role, mcid, artifact = m.role, m.mcid, m.artifact
+		role, artifact = m.role, m.artifact
 	}
 	if artifact && !i.p.opts.KeepArtifacts {
 		return nil
 	}
-	if strings.ContainsRune(str, '�') {
+	if bytes.ContainsRune(text, '�') {
 		i.p.warn("unmapped-glyph", i.page.page.Number, "Some glyphs could not be mapped to Unicode.")
 	}
 	if !finiteRect(box) {
@@ -480,7 +630,16 @@ func (i *interpreter) show(s string) error {
 	if !i.p.opts.KeepArtifacts && math.Abs(transform[1]) > math.Abs(transform[0])*2 && (box.X+box.W < i.page.page.Width*.08 || box.X > i.page.page.Width*.92) {
 		return nil
 	}
-	i.page.spans = append(i.page.spans, span{text: str, box: box, size: size, bold: g.font.bold, italic: g.font.italic, mono: g.font.mono, role: role, mcid: mcid, baseline: baseline, font: g.font, encoded: encoded, graphics: saved})
+	// Only emitted spans keep a state. The states are allocated in blocks:
+	// one allocation per span was a large share of extraction time.
+	if len(i.p.states) == cap(i.p.states) {
+		i.p.states = make([]graphics, 0, 64)
+	}
+	i.p.states = append(i.p.states, g.graphics)
+	state := &i.p.states[len(i.p.states)-1]
+	state.tm = tm
+	state.encoded = encoded
+	i.page.spans = append(i.page.spans, span{text: string(text), box: box, size: size, bold: g.font.bold, italic: g.font.italic, mono: g.font.mono, role: role, baseline: baseline, font: g.font, graphics: state})
 	return nil
 }
 func finiteRect(r Rect) bool {
@@ -497,6 +656,11 @@ func (i *interpreter) xobject(key string) error {
 		return nil
 	}
 	if named(s.dict["Subtype"]) == "Image" {
+		if r := i.g.ctm.rect(0, 0, 1, 1); r.W*r.H > i.page.page.Width*i.page.page.Height/2 {
+			i.page.scanned = true
+			m := i.g.ctm
+			i.page.scan, i.page.scanBox, i.page.scanUpright = s, r, m[1] == 0 && m[2] == 0 && m[0] > 0 && m[3] < 0
+		}
 		id, e := i.p.image(s, i.page.page.Number)
 		if e != nil {
 			if errors.Is(e, ErrLimit) {
@@ -634,24 +798,30 @@ func safeLink(s string) bool {
 func deduplicateSpans(spans []span) []span {
 	// Overprinted text is a common bold/shadow technique. It must not duplicate
 	// the words in reading output. Compare adjacent position-sorted spans.
-	sort.SliceStable(spans, func(i, j int) bool {
-		if spans[i].box.Y != spans[j].box.Y {
-			return spans[i].box.Y < spans[j].box.Y
+	// Sorting indices moves far less memory than sorting the spans.
+	order := make([]int32, len(spans))
+	for j := range order {
+		order[j] = int32(j)
+	}
+	slices.SortStableFunc(order, func(a, b int32) int {
+		if spans[a].box.Y != spans[b].box.Y {
+			return cmp.Compare(spans[a].box.Y, spans[b].box.Y)
 		}
-		return spans[i].box.X < spans[j].box.X
+		return cmp.Compare(spans[a].box.X, spans[b].box.X)
 	})
-	out := spans[:0]
-	for _, s := range spans {
+	out := make([]span, 0, len(spans))
+	for _, k := range order {
+		s := &spans[k]
 		duplicate := false
 		for j := len(out) - 1; j >= 0 && j >= len(out)-12; j-- {
-			t := out[j]
+			t := &out[j]
 			if math.Abs(t.box.Y-s.box.Y) < 1 && math.Abs(t.box.X-s.box.X) < 1 && s.text == t.text {
 				duplicate = true
 				break
 			}
 		}
 		if !duplicate && utf8.ValidString(s.text) {
-			out = append(out, s)
+			out = append(out, *s)
 		}
 	}
 	return out

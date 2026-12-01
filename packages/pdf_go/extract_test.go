@@ -75,9 +75,27 @@ three) <FEFF0041> << /Flag true /X null >>]`)}
 }
 func TestUnicodeCMapAndActualText(t *testing.T) {
 	cmap := `2 beginbfchar <0001> <00660069> <0002> <D83DDE80> endbfchar 1 beginbfrange <0003> <0005> [<0041> <0042> <0043>] endbfrange`
-	m, l, e := parseCMap([]byte(cmap))
-	if e != nil || m["\x00\x01"] != "fi" || m["\x00\x02"] != "🚀" || m["\x00\x05"] != "C" || len(l) != 1 || l[0] != 2 {
-		t.Fatalf("%v %v %v", m, l, e)
+	m, e := parseCMap([]byte(cmap))
+	get := func(code string) string { u, _ := m.lookup(code); return u }
+	if e != nil || get("\x00\x01") != "fi" || get("\x00\x02") != "🚀" || get("\x00\x05") != "C" || len(m.lengths) != 1 || m.lengths[0] != 2 {
+		t.Fatalf("%v %v", m, e)
+	}
+	// OCR text layers declare every 2-byte code as 256-code ranges. They stay
+	// compact and still resolve every code, including a carry into the high byte.
+	m, e = parseCMap([]byte(`2 beginbfrange <0100> <01FF> <0100> <0000> <00FF> <00F0> endbfrange 1 beginbfchar <41> <0062> endbfchar`))
+	if e != nil || len(m.chars) != 1 || len(m.ranges) != 2 || get("\x00\x00") != "ð" || get("\x00\x10") != "Ā" || get("\x01\xff") != "ǿ" || get("A") != "b" || get("\x02\x00") != "" {
+		t.Fatalf("%v %v", m, e)
+	}
+	// When codes are mapped twice, the later declaration wins in any order.
+	for cmap, want := range map[string]string{
+		`1 beginbfrange <0000> <00FF> <0000> endbfrange 1 beginbfchar <0041> <0062> endbfchar`: "b",
+		`1 beginbfchar <0041> <0062> endbfchar 1 beginbfrange <0000> <00FF> <0000> endbfrange`: "A",
+		`2 beginbfrange <0000> <00FF> <0000> <0041> <0041> <0062> endbfrange`:                  "b",
+		`2 beginbfrange <0041> <0041> <0062> <0000> <00FF> <0000> endbfrange`:                  "A",
+	} {
+		if m, e = parseCMap([]byte(cmap)); e != nil || get("\x00\x41") != want || get("\x00\x42") != "B" {
+			t.Fatalf("%s: %v %v", cmap, m, e)
+		}
 	}
 	d, e := Extract(simplePDF("BT /F1 12 Tf 54 700 Td /Span << /ActualText <FEFF0063006C00650061006E> >> BDC (junk) Tj EMC ET"), Options{})
 	if e != nil {
@@ -331,7 +349,7 @@ func TestTextMatrixScaleAndExpansionLimits(t *testing.T) {
 	if !errors.Is(err, ErrLimit) {
 		t.Fatalf("unbounded graphics transform: %v", err)
 	}
-	_, _, err = parseCMap([]byte("2 beginbfrange <0000> <FFFF> <0041> <0000> <FFFF> <0041> endbfrange"))
+	_, err = parseCMap([]byte("2 beginbfrange <0000> <FFFF> <0041> <0000> <FFFF> <0041> endbfrange"))
 	if !errors.Is(err, ErrLimit) {
 		t.Fatalf("overlapping CMap ranges: %v", err)
 	}

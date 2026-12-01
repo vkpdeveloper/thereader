@@ -36,6 +36,13 @@ type Options struct {
 	Limits  Limits
 	// KeepArtifacts retains marked artifacts and repeating margin text.
 	KeepArtifacts bool
+	// NoImageAssets leaves raster images out of Assets, for callers that only
+	// need text. Images are still decoded, so the same image blocks appear,
+	// but with an empty Asset. PNG encoding of page scans is skipped.
+	NoImageAssets bool
+	// ReadPixels rereads doubtful words of a scan's invisible OCR layer from
+	// the page image. It decodes every scanned page, so it is off by default.
+	ReadPixels bool
 }
 
 func (o Options) normalized() Options {
