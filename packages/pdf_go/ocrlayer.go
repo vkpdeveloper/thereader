@@ -236,7 +236,8 @@ func fixOCRLayer(pages []*pageContent) {
 			live = append(live, w)
 		}
 	}
-	for _, n := range ocrNeighbors(live) {
+	neighbors := ocrNeighbors(live)
+	for _, n := range neighbors {
 		w := live[n.i]
 		var prev, next string
 		if n.prev >= 0 {
@@ -247,6 +248,7 @@ func fixOCRLayer(pages []*pageContent) {
 		}
 		fields[w.field] = f.fixWord(fields[w.field], prev, next)
 	}
+	f.respellWords(fields, live, neighbors)
 	for _, sf := range spans {
 		if !ocrSameText(fields[sf.lo:sf.hi], sf.s.text) {
 			sf.s.text = strings.Join(fields[sf.lo:sf.hi], " ")
@@ -604,12 +606,6 @@ func (f *ocrFixer) replacement(w string) string {
 	}
 	if b == "" {
 		b = f.listed(w)
-	}
-	if b == "" {
-		b = f.spelling(w)
-	}
-	if b == "" {
-		b = f.twoListed(w)
 	}
 	f.best[w] = b
 	return b

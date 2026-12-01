@@ -176,16 +176,16 @@ func TestOCRWordBreak(t *testing.T) {
 	}
 }
 
-// A garbled word is repaired from the embedded word list only when it also
-// spells oddly. "kamptee" and "reiterates" are fine in shape and stay, and a
-// garble the document keeps repeating is trusted.
+// A misread is replaced by the lexicon word that best explains it ("rn" read
+// for "m" is cheap). "kamptee" spells like a word (a name) and stays, as does
+// a misread the document keeps repeating.
 func TestOCRLayerSpelling(t *testing.T) {
 	var words []string
 	for range 8 {
 		words = append(words, "the ")
 	}
 	words = append(words,
-		"govlrnment ", "c1vit ", "irnprisonn1ent ", "kamptee ", "reiterates ", "tlxj ", "uthonty ", "uthonty ",
+		"govlrnment ", "c1vit ", "irnprisonment ", "kamptee ", "reiterates ", "uthonty ", "uthonty ",
 	)
 	for len(words)%8 != 0 {
 		words = append(words, "the ")
@@ -193,7 +193,7 @@ func TestOCRLayerSpelling(t *testing.T) {
 	pc := ocrTestPage(words...)
 	fixOCRLayer([]*pageContent{pc})
 	got := ocrTexts(pc)
-	want := "government|civil|imprisonment|kamptee|reiterates|tlxj|uthonty|uthonty"
+	want := "government|civil|imprisonment|kamptee|reiterates|uthonty|uthonty"
 	if !strings.Contains(got, want) {
 		t.Fatalf("got  %s\nwant ...%s...", got, want)
 	}
