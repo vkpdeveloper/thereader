@@ -526,7 +526,7 @@ func respellable(core string) bool {
 // are done, so that each word sees its corrected neighbours. A word broken at
 // a line end is corrected together with its rest, the word layout will make
 // of them.
-func (f *ocrFixer) respellWords(fields []string, words []ocrWord, neighbors []ocrNeighbor) {
+func (f *ocrFixer) respellWords(fields []string, words []ocrWord, neighbors []ocrNeighbor, fixed []bool) {
 	field := func(i int) string {
 		if i < 0 {
 			return ""
@@ -566,7 +566,7 @@ func (f *ocrFixer) respellWords(fields []string, words []ocrWord, neighbors []oc
 	for _, n := range neighbors {
 		_, core, suf := splitOCRWord(field(n.i))
 		switch {
-		case core == "":
+		case core == "" || fixed[words[n.i].field]:
 		case ocrBroken(suf):
 			if r := rest(n); r >= 0 {
 				tails[r] = true

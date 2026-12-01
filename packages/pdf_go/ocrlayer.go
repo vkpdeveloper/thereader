@@ -157,6 +157,7 @@ func fixOCRLayer(pages []*pageContent) {
 		}
 		dropMarginMisreads(pc)
 		joinOCRStrokes(pc)
+		fixOCRNumbers(pc)
 		dropOCRSpecks(pc, ocrGlued(pc.spans))
 		glued := ocrGlued(pc.spans)
 		for j := range pc.spans {
@@ -237,6 +238,8 @@ func fixOCRLayer(pages []*pageContent) {
 		}
 	}
 	neighbors := ocrNeighbors(live)
+	// Words a rule above rewrote (a number, a citation) are not respelled.
+	fixedField := make([]bool, len(fields))
 	for _, n := range neighbors {
 		w := live[n.i]
 		var prev, next string
@@ -246,12 +249,20 @@ func fixOCRLayer(pages []*pageContent) {
 		if n.next >= 0 {
 			next = fields[live[n.next].field]
 		}
-		fields[w.field] = f.fixWord(fields[w.field], prev, next)
+		if fixed := f.fixWord(fields[w.field], prev, next); fixed != fields[w.field] {
+			fields[w.field], fixedField[w.field] = fixed, true
+		}
 	}
-	f.respellWords(fields, live, neighbors)
+	f.respellWords(fields, live, neighbors, fixedField)
 	for _, sf := range spans {
 		if !ocrSameText(fields[sf.lo:sf.hi], sf.s.text) {
 			sf.s.text = strings.Join(fields[sf.lo:sf.hi], " ")
+		}
+	}
+	// Last, so spelling still reads "Sonajee(')" as the word "Sonajee".
+	for _, pc := range pages {
+		if pc.scanned {
+			numberOCRFootnotes(pc)
 		}
 	}
 }
@@ -442,6 +453,9 @@ func (f *ocrFixer) fixWord(w, prev, next string) string {
 	if strings.HasSuffix(pre, `\`) && (strings.HasPrefix(core, "V") || strings.HasPrefix(core, "v")) {
 		pre = pre[:len(pre)-1]
 		core = map[byte]string{'V': "W", 'v': "w"}[core[0]] + core[1:]
+	}
+	if d := ocrNumeral(pre, core, suf, prev); d != "" {
+		return pre + d + suf
 	}
 	if core == "I" || core == "l" || core == "i" {
 		_, before, _ := splitOCRWord(prev)
