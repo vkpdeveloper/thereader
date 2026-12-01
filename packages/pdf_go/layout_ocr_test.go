@@ -105,3 +105,23 @@ func TestWrappedTableCellsReadCellByCell(t *testing.T) {
 		t.Fatalf("prose order %q, want %q", got, want)
 	}
 }
+
+func TestMarginSpecksLeaveLineLettersAndSideNotes(t *testing.T) {
+	at := func(text string, x, baseline float64) span {
+		return span{text: text, size: 10, baseline: baseline, box: Rect{x, baseline - 8, 8, 10}, graphics: &graphics{mode: 3}}
+	}
+	margin := []span{
+		// Left: line letters, one with a speck stuck to it, and the page
+		// edge read as strokes.
+		at("B ", 20, 100), at("I ", 8, 120), at("·F ", 20, 140), at("1 ", 8, 160), at("E. ", 20, 180),
+		// Right: a side note, garbled words and all.
+		at("Shanmugam ", 360, 100), at("v. ", 360, 112), at("J. ", 360, 124),
+	}
+	var got []string
+	for _, s := range dropMarginSpecks(margin, 430) {
+		got = append(got, strings.TrimSpace(s.text))
+	}
+	if want := "B F E Shanmugam v. J."; strings.Join(got, " ") != want {
+		t.Fatalf("got %q, want %q", strings.Join(got, " "), want)
+	}
+}

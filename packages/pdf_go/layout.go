@@ -340,6 +340,7 @@ func finishLine(l *line) {
 
 func (p *pdf) layout(pc *pageContent, bodySize float64) []Block {
 	bodySpans, marginSpans := splitMargins(pc.spans, pc.page.Width)
+	marginSpans = dropMarginSpecks(marginSpans, pc.page.Width)
 	lines := makeLines(bodySpans)
 	// A frame drawn on or near the page edge (common around scanned pages)
 	// encloses everything, so it cannot delimit a table or algorithm. Near

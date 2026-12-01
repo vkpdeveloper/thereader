@@ -361,11 +361,27 @@ func ocrLineEnd(spans []span, j int) bool {
 	return true
 }
 
+// ocrOwnLine reports whether no other invisible span shares span j's line.
+func ocrOwnLine(spans []span, j int) bool {
+	a := &spans[j]
+	for k := range spans {
+		b := &spans[k]
+		if k != j && b.graphics.mode == 3 && math.Abs(b.baseline-a.baseline) < max(a.size, b.size)*.5 {
+			return false
+		}
+	}
+	return true
+}
+
 // dropOCRSpecks removes invisible spans that are dirt on the scan rather than
 // words: a lone "c" (almost always a misread margin letter or speck), a lone
 // letter in the side margins, and an "I"-like stroke far larger than the text.
 // Margin line letters A-H, "a" and "I" are kept, and so is any one-letter
-// piece of a word split across spans.
+// piece of a word split across spans. Punctuation without letters or digits
+// is dirt when far off the text size, in a side margin or alone on its line
+// (a dot read as ","; asterisks there are a printed section break). Left on
+// a line between a table's rows, such a dot makes the table read column by
+// column.
 func dropOCRSpecks(pc *pageContent, glued []bool) {
 	var sizes []float64
 	for _, s := range pc.spans {
@@ -383,7 +399,7 @@ func dropOCRSpecks(pc *pageContent, glued []bool) {
 		t := strings.TrimSpace(s.text)
 		speck := false
 		margin := s.box.X < pc.page.Width*.08 || s.box.X > pc.page.Width*.9
-		if s.graphics.mode == 3 && t != "" && !strings.ContainsFunc(t, func(r rune) bool { return r < 128 && ocrAlnum(byte(r)) }) && (s.size > body*1.5 || s.size < body*.6 || strings.Trim(t, "·•~@") == "" || margin && strings.Trim(t, "-\u00ad") != "") {
+		if s.graphics.mode == 3 && t != "" && !strings.ContainsFunc(t, func(r rune) bool { return r < 128 && ocrAlnum(byte(r)) }) && (s.size > body*1.5 || s.size < body*.6 || strings.Trim(t, "·•~@") == "" || margin && strings.Trim(t, "-\u00ad") != "" || ocrOwnLine(pc.spans, j) && !strings.Contains(t, "*")) {
 			speck = true
 		}
 		if s.graphics.mode == 3 && len(t) == 1 && strings.HasSuffix(s.text, " ") && !glued[j] {
@@ -402,6 +418,55 @@ func dropOCRSpecks(pc *pageContent, glued []bool) {
 		}
 	}
 	pc.spans = kept
+}
+
+// dropMarginSpecks cleans the text splitMargins found outside the body of a
+// scanned page. Law reports print line letters (A-H) there, and older
+// volumes side notes. On a side of the page without side notes, anything but
+// a line letter is dirt or the page edge read as text: a stroke read as "I",
+// "1" or "J", a dot read as "o". Such a speck is dropped if it has at most two
+// letters or digits, and a line letter with a speck stuck to it ("·F", "E.")
+// becomes the bare letter. A side has side notes when a margin word there has
+// three or more letters or digits; their words, and the specks among them,
+// are all kept, since a garbled side note can look like specks.
+func dropMarginSpecks(margin []span, width float64) []span {
+	alnum := func(s span) int {
+		n := 0
+		for i := range len(s.text) {
+			if ocrAlnum(s.text[i]) {
+				n++
+			}
+		}
+		return n
+	}
+	side := func(s span) int {
+		if s.box.X+s.box.W/2 < width/2 {
+			return 0
+		}
+		return 1
+	}
+	var noted [2]bool // left and right
+	for _, s := range margin {
+		if alnum(s) > 2 {
+			noted[side(s)] = true
+		}
+	}
+	kept := margin[:0]
+	for _, s := range margin {
+		if noted[side(s)] {
+			kept = append(kept, s)
+			continue
+		}
+		t := strings.TrimFunc(s.text, func(r rune) bool { return r >= 128 || !ocrAlnum(byte(r)) })
+		switch {
+		case len(t) == 1 && t[0] >= 'A' && t[0] <= 'H':
+			s.text = t + " "
+		case alnum(s) <= 2:
+			continue
+		}
+		kept = append(kept, s)
+	}
+	return kept
 }
 
 type ocrFixer struct {

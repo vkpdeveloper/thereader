@@ -244,3 +244,18 @@ func TestOCRLayerCitations(t *testing.T) {
 		t.Fatalf("got  %s\nwant ...%s", got, want)
 	}
 }
+
+func TestOCRPunctuationAloneOnItsLineIsASpeck(t *testing.T) {
+	pc := ocrTestPage(strings.Fields("the court was & for of India the")...)
+	for i := range pc.spans {
+		pc.spans[i].text += " "
+	}
+	alone := func(text string, baseline float64) span {
+		return span{text: text, size: 8, baseline: baseline, box: Rect{150, baseline - 7, 6, 8}, graphics: &graphics{mode: 3}}
+	}
+	pc.spans = append(pc.spans, alone(", ", 112), alone("* * * ", 130))
+	fixOCRLayer([]*pageContent{pc})
+	if got, want := ocrTexts(pc), "the|court|was|&|for|of|India|the|* * *"; got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
