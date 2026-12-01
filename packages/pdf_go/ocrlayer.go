@@ -4,6 +4,7 @@ import (
 	"cmp"
 	_ "embed"
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
 	"strings"
@@ -58,13 +59,7 @@ const ocrLetterShapes = "/!<;:]·•~"
 //
 //go:embed data/ocr-confusable-words.txt
 var ocrConfusableData string
-var ocrConfusable = func() map[string]bool {
-	words := map[string]bool{}
-	for _, w := range strings.Fields(ocrConfusableData) {
-		words[w] = true
-	}
-	return words
-}()
+var ocrConfusable = sync.OnceValue(func() *ocrWordIndex { return newOCRWordIndex(ocrConfusableData) })
 
 // Common words of the scanned law reports, most frequent first. Only unlisted
 // words get the looser corrections (one letter, two confusions, or a listed
@@ -73,15 +68,76 @@ var ocrConfusable = func() map[string]bool {
 //
 //go:embed data/ocr-words.txt
 var ocrWordsData string
-var ocrWordList = sync.OnceValue(func() []string { return strings.Fields(ocrWordsData) })
-var ocrWordRank = sync.OnceValue(func() map[string]int {
-	words := ocrWordList()
-	rank := make(map[string]int, len(words))
-	for i, w := range words {
-		rank[w] = i
+var ocrWordRank = sync.OnceValue(func() *ocrWordIndex { return newOCRWordIndex(ocrWordsData) })
+
+// ocrWordIndex looks up the words of an embedded list, one word per line, by
+// their line number. It is a hash table of line numbers over the list's own
+// text, so building it allocates two small slices instead of a string and a
+// map entry per word: the command line tool starts a process per PDF and
+// builds it every time.
+type ocrWordIndex struct {
+	data   string
+	starts []uint32 // where each line starts, then one past the last newline
+	slots  []uint16 // a line number plus one, 0 for none; open addressing
+}
+
+func newOCRWordIndex(data string) *ocrWordIndex {
+	n := strings.Count(data, "\n") + 1
+	x := &ocrWordIndex{data: data, starts: make([]uint32, 0, n+1)}
+	// At most half full, so a lookup rarely probes more than two slots.
+	x.slots = make([]uint16, max(16, 2<<bits.Len(uint(n))))
+	add := func(start, end int) {
+		i := x.slot(data[start:end])
+		for x.slots[i] != 0 {
+			i = (i + 1) & (len(x.slots) - 1)
+		}
+		x.slots[i] = uint16(len(x.starts) + 1)
+		x.starts = append(x.starts, uint32(start))
 	}
-	return rank
-})
+	at := 0
+	for i := range len(data) {
+		if data[i] == '\n' {
+			add(at, i)
+			at = i + 1
+		}
+	}
+	if at < len(data) { // the last word has no newline
+		add(at, len(data))
+		at = len(data) + 1
+	}
+	x.starts = append(x.starts, uint32(at))
+	return x
+}
+
+// len returns the number of words.
+func (x *ocrWordIndex) len() int { return len(x.starts) - 1 }
+
+func (x *ocrWordIndex) word(r int) string { return x.data[x.starts[r] : x.starts[r+1]-1] }
+
+// slot hashes w (FNV-1a) to where its search starts.
+func (x *ocrWordIndex) slot(w string) int {
+	h := uint32(2166136261)
+	for i := 0; i < len(w); i++ {
+		h = (h ^ uint32(w[i])) * 16777619
+	}
+	return int(h) & (len(x.slots) - 1)
+}
+
+// find returns the line number of w, its rank in a list ordered by frequency.
+func (x *ocrWordIndex) find(w string) (rank int, ok bool) {
+	for i := x.slot(w); x.slots[i] != 0; i = (i + 1) & (len(x.slots) - 1) {
+		if r := int(x.slots[i]) - 1; x.word(r) == w {
+			return r, true
+		}
+	}
+	return 0, false
+}
+
+// has reports whether w is listed.
+func (x *ocrWordIndex) has(w string) bool {
+	_, ok := x.find(w)
+	return ok
+}
 
 // Legal abbreviations whose slash or bracket old OCR reads as a letter:
 // "u/s" (under section) as "uls", "M/s" (Messrs) as "Mis", "JJ.]" closing a
@@ -474,6 +530,7 @@ type ocrFixer struct {
 	caps   map[string]int    // how many of those start with a capital
 	upper  map[string]int    // and how many are all capitals ("IPC")
 	best   map[string]string // memoized replacement per lower-case core, "" for none
+	fixed  map[string]string // memoized fixWord per word, see ocrContextFree
 	tails  map[string]bool
 	prefix map[string]int // see prefixes
 	// Candidate spellings are built here to avoid allocations; one holds
@@ -482,11 +539,54 @@ type ocrFixer struct {
 	// common lists, by length, the words frequent enough to back a
 	// one-letter correction.
 	common map[int][]string
+	// Scratch space of respellCore, kept between words.
+	respellings []ocrRespelling
+	costs       ocrCostTable
 }
 
 // fixWord rewrites one space-separated word, keeping its punctuation. prev
 // and next are the words around it on the page, or "".
 func (f *ocrFixer) fixWord(w, prev, next string) string {
+	// Most words recur, and most fix the same way wherever they stand.
+	if fixed, ok := f.fixed[w]; ok {
+		return fixed
+	}
+	fixed := f.fixWordAt(w, prev, next)
+	if _, core, suf := splitOCRWord(w); ocrContextFree(core, suf) {
+		if f.fixed == nil {
+			f.fixed = map[string]string{}
+		}
+		f.fixed[w] = fixed
+	}
+	return fixed
+}
+
+// ocrContextFree reports whether fixWord treats a word the same between any
+// neighbours. They only matter to a middle dot ending the word, to numbers
+// and to the letters of numbering ("I", "II", "sec", "DJ" closing a margin
+// reference), so a core of letters is free of them once one of its letters
+// is one ocrNumeral never reads as a digit. Keep this in step with fixWordAt
+// and ocrNumeral.
+func ocrContextFree(core, suf string) bool {
+	if strings.HasPrefix(suf, "·") || len(core) < 2 || !ocrAllLetters(core) ||
+		strings.EqualFold(core, "sec") || strings.Trim(core, "Iil") == "" ||
+		len(core) == 2 && core[0] >= 'A' && core[0] <= 'H' && strings.IndexByte("Jjl1I", core[1]) >= 0 {
+		return false
+	}
+	n := len(core)
+	if core[n-1] >= 'A' && core[n-1] <= 'H' {
+		n-- // a section letter, as in "5B"
+	}
+	for i := range n {
+		if strings.IndexByte(ocrDigitShapes, core[i]) < 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// fixWordAt is fixWord without the memo.
+func (f *ocrFixer) fixWordAt(w, prev, next string) string {
 	pre, core, suf := splitOCRWord(w)
 	// A middle dot ending a line is a hyphen, unless the word is complete
 	// and the document does not know the word it makes with the next one
@@ -494,8 +594,8 @@ func (f *ocrFixer) fixWord(w, prev, next string) string {
 	if dot, ok := strings.CutPrefix(suf, "·"); ok {
 		_, after, _ := splitOCRWord(next)
 		rank, whole := ocrWordRank(), strings.ToLower(core+after)
-		_, listed := rank[strings.ToLower(core)]
-		_, listedWhole := rank[whole]
+		_, listed := rank.find(strings.ToLower(core))
+		_, listedWhole := rank.find(whole)
 		if !listed || listedWhole || f.freq[whole] > 0 {
 			return pre + core + "-" + dot
 		}
@@ -606,7 +706,7 @@ func (f *ocrFixer) spell(orig, b string) string {
 // function word followed by "the" ("forthe", "thatthe"), or by the "s." that
 // abbreviates "section" ("ands. 302").
 func (f *ocrFixer) joined(w, suf string) (string, string, bool) {
-	if f.freq[w] > ocrRareMax || ocrConfusable[w] || !ocrPlain(w) {
+	if f.freq[w] > ocrRareMax || ocrConfusable().has(w) || !ocrPlain(w) {
 		return "", "", false
 	}
 	for _, head := range []string{"of", "if"} {
@@ -652,9 +752,9 @@ func (f *ocrFixer) pieces(a, b string) bool {
 	}
 	// Two real words stay apart unless the whole is a real word too.
 	rank := ocrWordRank()
-	_, listedA := rank[string(whole[:len(coreA)])]
-	_, listedB := rank[string(whole[len(coreA):])]
-	_, listed := rank[string(whole)]
+	_, listedA := rank.find(string(whole[:len(coreA)]))
+	_, listedB := rank.find(string(whole[len(coreA):]))
+	_, listed := rank.find(string(whole))
 	return listed || !listedA || !listedB
 }
 
@@ -716,7 +816,7 @@ func (f *ocrFixer) confusion(w string) string {
 		n = max(n, f.freq[bare])
 	}
 	// Short words with a slash are abbreviations such as "u/s" or "M/s".
-	if n > ocrRareMax || len(w) < 2 || ocrConfusable[bare] || f.tails[w] || strings.Contains(w, "/") && len(w) <= 4 {
+	if n > ocrRareMax || len(w) < 2 || ocrConfusable().has(bare) || f.tails[w] || strings.Contains(w, "/") && len(w) <= 4 {
 		return ""
 	}
 	need := max(ocrSupportMin, ocrSupportX*n)
@@ -750,13 +850,20 @@ func (f *ocrFixer) confusion(w string) string {
 // unlisted word into ("tl1e", "cou11"). Two changes need more support than one.
 func (f *ocrFixer) twoConfusions(w string) string {
 	n := f.freq[w]
-	if n > ocrRareMax || len(w) < 3 || !ocrPlain(w) || ocrConfusable[w] || f.tails[w] {
+	if n > ocrRareMax || len(w) < 3 || !ocrPlain(w) || ocrConfusable().has(w) || f.tails[w] {
 		return ""
 	}
-	if _, listed := ocrWordRank()[w]; listed {
+	if ocrWordRank().has(w) {
 		return ""
 	}
 	need := max(ocrTwoMin, ocrTwoX*n)
+	// The first change leaves the start of w before it, and starts of w are
+	// supported up to a length: support only shrinks as a start grows.
+	prefixes := f.prefixes()
+	supported := 0 // the first start of w without the support
+	for supported <= len(w) && prefixes[w[:supported]] >= need {
+		supported++
+	}
 	best, bestN, second := "", 0, 0
 	for i := 0; i < len(w); i++ {
 		for _, c := range ocrConfusionsAt[w[i]] {
@@ -764,9 +871,9 @@ func (f *ocrFixer) twoConfusions(w string) string {
 				continue
 			}
 			f.one = append(append(append(f.one[:0], w[:i]...), c[1]...), w[i+len(c[0]):]...)
-			for j := 0; j < len(f.one) && f.prefixes()[string(f.one[:j])] >= need; j++ {
+			for j := 0; j < len(f.one) && (j <= i && j < supported || j > i && prefixes[string(f.one[:j])] >= need); j++ {
 				for _, d := range ocrConfusionsAt[f.one[j]] {
-					if !strings.HasPrefix(string(f.one[j:]), d[0]) {
+					if len(f.one)-j < len(d[0]) || string(f.one[j:j+len(d[0])]) != d[0] {
 						continue
 					}
 					f.buf = append(append(append(f.buf[:0], f.one[:j]...), d[1]...), f.one[j+len(d[0]):]...)
@@ -797,10 +904,10 @@ func (f *ocrFixer) twoConfusions(w string) string {
 // "no2").
 func (f *ocrFixer) nearest(w string) string {
 	n := f.freq[w]
-	if n > ocrRareMax || len(w) < 2 || !ocrPlain(w) || ocrConfusable[w] || f.tails[w] || ocrDigits(w) {
+	if n > ocrRareMax || len(w) < 2 || !ocrPlain(w) || ocrConfusable().has(w) || f.tails[w] || ocrDigits(w) {
 		return ""
 	}
-	if _, listed := ocrWordRank()[w]; listed {
+	if ocrWordRank().has(w) {
 		return ""
 	}
 	if f.common == nil {
@@ -859,7 +966,7 @@ func (f *ocrFixer) nearest(w string) string {
 // most common listed word one OCR confusion away, unless another listed word
 // nearly as common is also one confusion away.
 func (f *ocrFixer) listed(w string) string {
-	if f.freq[w] > 2 || len(w) < 4 || ocrConfusable[w] || f.tails[w] || !ocrPlain(w) {
+	if f.freq[w] > 2 || len(w) < 4 || ocrConfusable().has(w) || f.tails[w] || !ocrPlain(w) {
 		return ""
 	}
 	// Digits only count as letters inside a word ("se1vice"), not in "123a".
@@ -869,17 +976,17 @@ func (f *ocrFixer) listed(w string) string {
 		}
 	}
 	rank := ocrWordRank()
-	if _, listed := rank[w]; listed {
+	if rank.has(w) {
 		return ""
 	}
-	best, r0, r1 := "", len(rank), len(rank)
+	best, r0, r1 := "", rank.len(), rank.len()
 	for i := 0; i < len(w); i++ {
 		for _, c := range ocrConfusionsAt[w[i]] {
 			if !strings.HasPrefix(w[i:], c[0]) {
 				continue
 			}
 			f.buf = append(append(append(f.buf[:0], w[:i]...), c[1]...), w[i+len(c[0]):]...)
-			r, ok := rank[string(f.buf)]
+			r, ok := rank.find(string(f.buf))
 			switch {
 			case !ok || string(f.buf) == best:
 			case r < r0:

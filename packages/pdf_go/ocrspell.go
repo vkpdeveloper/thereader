@@ -25,8 +25,8 @@ import (
 //
 // The data comes from the text of 832 born-digital Supreme Court reports and
 // the misreads of scanned ones, see data/README.md. It is read in place from
-// the embedded bytes; only the confusion tables are built, once per process
-// and on the first misread.
+// the embedded bytes; only the confusion tables and the letter sets of the
+// lexicon index are built, once per process and on the first misread.
 
 const (
 	ocrLMMaxLen = 24 // longer words are not corrected
@@ -76,8 +76,13 @@ type ocrLexicon struct {
 	total float64
 	// Per word length, the byte offset of its first record, the number of
 	// records before it, and its number of records.
-	byLen                        []struct{ start, first, n int }
-	letters, ends, pairs, starts []byte // the arrays of ocrLexiconIndex
+	byLen         []struct{ start, first, n int }
+	pairs, starts []byte // arrays of ocrLexiconIndex
+	// The letters of every record, and per word length again in the order of
+	// last letters next to their record numbers (ends). near scans them for
+	// every misread, so they are decoded from the index once.
+	letters, endLetters []uint64
+	ends                []uint16
 }
 
 var ocrLex = sync.OnceValue(func() *ocrLexicon {
@@ -92,8 +97,18 @@ var ocrLex = sync.OnceValue(func() *ocrLexicon {
 		off += count * (n + 8)
 		first += count
 	}
-	l.letters = ocrLexiconIndex[:8*first]
-	l.ends = ocrLexiconIndex[8*first : 10*first]
+	l.letters = make([]uint64, first)
+	for i := range l.letters {
+		l.letters[i] = binary.LittleEndian.Uint64(ocrLexiconIndex[8*i:])
+	}
+	l.ends = make([]uint16, first)
+	l.endLetters = make([]uint64, first)
+	for _, s := range l.byLen {
+		for k := s.first; k < s.first+s.n; k++ {
+			l.ends[k] = binary.LittleEndian.Uint16(ocrLexiconIndex[8*first+2*k:])
+			l.endLetters[k] = l.letters[s.first+int(l.ends[k])]
+		}
+	}
 	l.pairs = ocrLexiconIndex[10*first : 14*first+4]
 	l.starts = ocrLexiconIndex[14*first+4:]
 	return l
@@ -155,14 +170,11 @@ func (l *ocrLexicon) near(w string, maxD int, found func(word string, rec, count
 	}
 	for n := max(1, len(w)-min(maxD, 2)); n <= min(len(l.byLen)-1, len(w)+min(maxD, 2)); n++ {
 		s := l.byLen[n]
-		masks := l.letters[8*s.first : 8*(s.first+s.n)]
-		ends := l.ends[2*s.first : 2*(s.first+s.n)]
 		// Each edit takes at most one letter from a word and adds at most
 		// one, and a change of length takes an edit that does only one of
 		// them. This check is much cheaper than the edit distance.
 		limit := 2*maxD - max(n-len(w), len(w)-n)
-		similar := func(i int) bool {
-			m := binary.LittleEndian.Uint64(masks[8*i:])
+		similar := func(m uint64) bool {
 			return bits.OnesCount64(m^letters) <= limit && bits.OnesCount64(letters&^m) <= maxD && bits.OnesCount64(m&^letters) <= maxD
 		}
 		try := func(i int) {
@@ -173,15 +185,16 @@ func (l *ocrLexicon) near(w string, maxD int, found func(word string, rec, count
 			}
 		}
 		lo, hi := l.group(n, 0, w[0])
-		for i := lo; i < hi; i++ {
-			if similar(i) {
-				try(i)
+		for i, m := range l.letters[s.first+lo : s.first+hi] {
+			if similar(m) {
+				try(lo + i)
 			}
 		}
-		// Records from lo to hi have been tried already.
 		a, b := l.group(n, 1, w[len(w)-1])
-		for k := a; k < b; k++ {
-			if i := int(binary.LittleEndian.Uint16(ends[2*k:])); (i < lo || i >= hi) && similar(i) {
+		ends := l.ends[s.first+a : s.first+b]
+		for k, m := range l.endLetters[s.first+a : s.first+b] {
+			// Records from lo to hi have been tried already.
+			if i := int(ends[k]); similar(m) && (i < lo || i >= hi) {
 				try(i)
 			}
 		}
@@ -378,11 +391,17 @@ var ocrChannelCosts = sync.OnceValue(func() *ocrChannel {
 	return c
 })
 
+// ocrCostTable is the table ocrChannel.cost works in: entry [i][j] is the
+// cheapest way to read the first i letters of the word as the first j of
+// the misread.
+type ocrCostTable [ocrLMMaxLen + 4][ocrLMMaxLen + 1]float32
+
 // cost returns the cheapest way, in nats, that the scanner reads word w (lower
 // case letters) as read, or math.MaxFloat32 if that costs limit or more.
 // shapes are the longer shapes read at each position of read (see shapesAt).
-func (c *ocrChannel) cost(w, read string, shapes *[ocrLMMaxLen + 1]uint64, limit float32) float32 {
-	var d [ocrLMMaxLen + 4][ocrLMMaxLen + 1]float32
+// d is scratch space: only the part the two words span is set and read, so
+// one table serves every call and need not be cleared.
+func (c *ocrChannel) cost(w, read string, shapes *[ocrLMMaxLen + 1]uint64, limit float32, d *ocrCostTable) float32 {
 	if len(w) >= len(d) || len(read) >= len(d[0]) {
 		return math.MaxFloat32
 	}
@@ -808,19 +827,16 @@ func (f *ocrFixer) respellCore(core, before, after string) string {
 	context := newOCRContext(lex, before, after)
 	// Candidates are scored from the most promising on: the best so far
 	// rules out the others early, before their costlier parts are worked out.
-	type candidate struct {
-		word          string
-		rec, count, d int
-		bound         float64 // the highest score it can have
-	}
-	candidates := make([]candidate, 0, 32)
+	// Long misreads have hundreds, so their slice is reused.
+	candidates := f.respellings[:0]
 	lex.near(lower, maxD, func(cand string, rec, n, d int) {
 		if len(lower) == 2 && len(cand) != 2 || ocrInflected(cand, lower) {
 			return
 		}
-		candidates = append(candidates, candidate{cand, rec, n, d, context.bound(n) - float64(channel.perEdit)*float64(d)})
+		candidates = append(candidates, ocrRespelling{cand, rec, n, d, context.bound(n) - float64(channel.perEdit)*float64(d)})
 	})
-	slices.SortFunc(candidates, func(a, b candidate) int { return cmp.Compare(b.bound, a.bound) })
+	f.respellings = candidates
+	slices.SortFunc(candidates, func(a, b ocrRespelling) int { return cmp.Compare(b.bound, a.bound) })
 	for _, c := range candidates {
 		if c.bound <= bestScore {
 			break
@@ -831,7 +847,7 @@ func (f *ocrFixer) respellCore(core, before, after string) string {
 		if limit <= float64(channel.perEdit)*float64(c.d) {
 			continue
 		}
-		if cost := float64(channel.cost(c.word, lower, &shapes, float32(limit))); cost < limit {
+		if cost := float64(channel.cost(c.word, lower, &shapes, float32(limit), &f.costs)); cost < limit {
 			best, bestScore = c.word, p-cost
 		}
 	}
@@ -839,6 +855,14 @@ func (f *ocrFixer) respellCore(core, before, after string) string {
 		return ""
 	}
 	return f.spell(core, best)
+}
+
+// ocrRespelling is a lexicon word that a misread may stand for, see
+// respellCore.
+type ocrRespelling struct {
+	word          string
+	rec, count, d int
+	bound         float64 // the highest score it can have
 }
 
 // ocrInflected reports whether words a and b differ only by an ending of
@@ -859,6 +883,7 @@ type ocrContext struct {
 	nBefore       float64 // corpus counts
 	nAfter        float64
 	pAfter        float64 // the unigram probability of after
+	logPAfter     float64 // and its logarithm, which every score subtracts
 }
 
 func newOCRContext(lex *ocrLexicon, before, after string) *ocrContext {
@@ -871,6 +896,7 @@ func newOCRContext(lex *ocrLexicon, before, after string) *ocrContext {
 		_, n := lex.find(after)
 		c.nAfter = float64(n)
 		c.pAfter = (c.nAfter + .5) / lex.total
+		c.logPAfter = math.Log(c.pAfter)
 	}
 	return c
 }
@@ -894,7 +920,7 @@ func (c *ocrContext) logProb(w string, rec, n int) float64 {
 		if min(n, int(c.nAfter)) >= ocrBigramMin {
 			pair = ocrPairCount(c.lex.after(rec), c.after)
 		}
-		p += ocrBigramProb(pair, float64(n), c.pAfter) - math.Log(c.pAfter)
+		p += ocrBigramProb(pair, float64(n), c.pAfter) - c.logPAfter
 	}
 	return p
 }
@@ -904,19 +930,21 @@ func (c *ocrContext) logProb(w string, rec, n int) float64 {
 // that is enough to be listed, or not listed.
 func (c *ocrContext) bound(n int) float64 {
 	pw := (float64(n) + .5) / c.lex.total
-	p := math.Log(pw)
+	var p float64
 	if c.before != "" {
 		p = ocrBigramProb(0, c.nBefore, pw)
 		if pair := min(int(c.nBefore), n); pair >= ocrBigramMin {
 			p = max(p, ocrBigramProb(pair, c.nBefore, pw))
 		}
+	} else {
+		p = math.Log(pw)
 	}
 	if c.after != "" {
 		q := ocrBigramProb(0, float64(n), c.pAfter)
 		if pair := min(n, int(c.nAfter)); pair >= ocrBigramMin {
 			q = max(q, ocrBigramProb(pair, float64(n), c.pAfter))
 		}
-		p += q - math.Log(c.pAfter)
+		p += q - c.logPAfter
 	}
 	return p
 }

@@ -259,3 +259,23 @@ func TestOCRPunctuationAloneOnItsLineIsASpeck(t *testing.T) {
 		t.Fatalf("got %s, want %s", got, want)
 	}
 }
+
+func TestOCRWordIndex(t *testing.T) {
+	for _, data := range []string{ocrWordsData, ocrConfusableData, "a\nbc", ""} {
+		x := newOCRWordIndex(data)
+		words := strings.Fields(data)
+		if x.len() != len(words) {
+			t.Fatalf("%d words, want %d", x.len(), len(words))
+		}
+		for i, w := range words {
+			if r, ok := x.find(w); !ok || r != i {
+				t.Fatalf("find(%q) = %d, %v, want %d", w, r, ok, i)
+			}
+			for _, v := range []string{w + "s", w[1:], strings.ToUpper(w), w + "\n"} {
+				if r, ok := x.find(v); ok && words[r] != v {
+					t.Fatalf("find(%q) = %d (%q)", v, r, words[r])
+				}
+			}
+		}
+	}
+}

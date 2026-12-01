@@ -120,7 +120,7 @@ func (p *pdf) readPixels(pages []*pageContent) {
 	rank := ocrWordRank()
 	known := func(core string) bool {
 		lower := strings.ToLower(core)
-		_, ok := rank[lower]
+		_, ok := rank.find(lower)
 		return ok || freq[lower] >= 3 || ocrDigits(core)
 	}
 	// Words the document writes the same way at least twice, and knows, are
