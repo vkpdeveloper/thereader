@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -68,5 +69,35 @@ func TestOCRLexiconNear(t *testing.T) {
 				t.Errorf("find(%q) = %d, %d, want %d, %d", word, r, c, rec, count)
 			}
 		}
+	}
+}
+
+// A short word is respelled when its neighbours call for a word the scanner
+// often reads as it. A misread with a speck in it is respelled even when the
+// document repeats it, unlike a repeated name or "and/or". Letters read as
+// shapes in words respell does not take are mended.
+func TestOCRLayerRealWordsAndShapes(t *testing.T) {
+	var words []string
+	for range 8 {
+		words = append(words, "the ")
+	}
+	first := len(words)
+	cases := []struct{ in, want string }{
+		{"the order of he court said that he", "the|order|of|the|court|said|that|he"},
+		{"Kera/a and/or Kera/a and/or kamptee kamptee was here", "Kerala|and/or|Kerala|and/or|kamptee|kamptee|was|here"},
+		{"u/s a/so v.'as v.·hich Monda! Cr!. Saha! s/o", "u/s|also|was|which|Mondal|Crl.|Saha!|s/o"},
+	}
+	var want []string
+	for _, c := range cases {
+		for _, w := range strings.Fields(c.in) {
+			words = append(words, w+" ")
+		}
+		want = append(want, c.want)
+	}
+	pc := ocrTestPage(words...)
+	fixOCRLayer([]*pageContent{pc})
+	pc.spans = pc.spans[first:]
+	if got := ocrTexts(pc); got != strings.Join(want, "|") {
+		t.Fatalf("got  %s\nwant %s", got, strings.Join(want, "|"))
 	}
 }

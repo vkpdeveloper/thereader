@@ -562,6 +562,7 @@ func (f *ocrFixer) respellWords(fields []string, words []ocrWord, neighbors []oc
 		rest int // of a broken word, or -1
 	}
 	var todos []todo
+	var reals []ocrNeighbor // listed words that may be other words, see respellReal
 	tails := map[int]bool{}
 	for _, n := range neighbors {
 		_, core, suf := splitOCRWord(field(n.i))
@@ -574,6 +575,8 @@ func (f *ocrFixer) respellWords(fields []string, words []ocrWord, neighbors []oc
 			}
 		case strings.Contains(core, "-") || f.misread(core):
 			todos = append(todos, todo{n, -1})
+		case ocrRealWord(core):
+			reals = append(reals, n)
 		}
 	}
 	for _, t := range todos {
@@ -605,6 +608,33 @@ func (f *ocrFixer) respellWords(fields []string, words []ocrWord, neighbors []oc
 			k := min(len(core), len(b)-1)
 			fields[words[n.i].field] = pre + b[:k] + suf
 			fields[words[r].field] = b[k:] + tailSuf
+		}
+	}
+	// Real words last, between corrected neighbours.
+	alts := map[string][]ocrAlt{}
+	for _, n := range reals {
+		prev := field(n.prev)
+		_, prevCore, prevSuf := splitOCRWord(prev)
+		if ocrBroken(prevSuf) || tails[n.i] {
+			continue
+		}
+		pre, core, suf := splitOCRWord(field(n.i))
+		// A leading "!" is a misread letter or a speck ("!he" for "the"), not
+		// punctuation; it goes with any correction.
+		speck := pre == "!"
+		var before, after string
+		if (pre == "" || speck) && prevSuf == "" {
+			before = strings.ToLower(prevCore)
+		}
+		if suf == "" {
+			_, after, _ = splitOCRWord(field(n.next))
+			after = strings.ToLower(after)
+		}
+		if b := respellReal(alts, core, before, after); b != "" {
+			if speck {
+				pre = ""
+			}
+			fields[words[n.i].field] = pre + b + suf
 		}
 	}
 }
@@ -639,8 +669,71 @@ func (f *ocrFixer) respell(pre, core, suf, prev, next string) string {
 	return pre + core + suf
 }
 
-// misread reports whether a word core may be a misread: the document uses it
-// at most once, the lexicon does not know it and it may be a word at all.
+// mendShapes mends letters misread as shapes in words that respell does not
+// take: "w" read as "v" and a speck ("v.as", "v.·hich", "v.rere" for "were"),
+// "l" read as "/" in words too short to tell from "u/s" and "s/o" ("a/so",
+// "He/d") and "l" or "i" read as "!" at the end of a word ("Monda!",
+// "Cr!."). The mended word must be in the lexicon, and more common than the
+// word read. It returns the mended core and suffix, and whether it mended.
+func mendShapes(core, suf string) (string, string, bool) {
+	if core == "" {
+		return core, suf, false
+	}
+	lex := ocrLex()
+	count := func(w string) int {
+		_, n := lex.find(strings.ToLower(w))
+		return n
+	}
+	switch {
+	case core[0] == 'v' || core[0] == 'V':
+		rest := strings.TrimLeft(core[1:], ".,'`·•‘’")
+		if rest == core[1:] || len(rest) < 2 || !ocrAllLetters(rest) || strings.ToLower(rest) != rest {
+			break
+		}
+		w := "w"
+		if core[0] == 'V' {
+			w = "W"
+		}
+		best, n := "", 0
+		// "rr" is a misread "w" too: "v.rere" is "were".
+		for _, c := range []string{w + rest, w + strings.TrimPrefix(rest, "r"), core[:1] + rest} {
+			if m := count(c); m > n {
+				best, n = c, m
+			}
+		}
+		if best != "" {
+			return best, suf, true
+		}
+	case len(core) <= 4 && strings.Count(core, "/") == 1:
+		// Short words joined by a slash are mostly abbreviations, so only a
+		// common word counts.
+		if c := strings.Replace(core, "/", "l", 1); ocrAllLetters(c) && count(c) >= 1000 {
+			return matchCase(core, strings.ToLower(c)), suf, true
+		}
+	case len(core) >= 2 && strings.HasPrefix(suf, "!") && ocrAllLetters(core):
+		n := count(core)
+		// respell weighs the neighbours of a short unknown word ("ant!" may
+		// be "and" as well as "anti").
+		if n == 0 && len(core) <= 3 {
+			break
+		}
+		// "l" is read as "!" half again as often as "i" (ocr-confusions.txt).
+		c, m := core+"l", count(core+"l")
+		if i := count(core + "i"); 2*i > 3*m {
+			c, m = core+"i", i
+		}
+		if m > n {
+			return matchCase(core, strings.ToLower(c)), suf[1:], true
+		}
+	}
+	return core, suf, false
+}
+
+// misread reports whether a word core may be a misread: the lexicon does not
+// know it, it may be a word at all and the document uses it at most once. A
+// repeated word of letters may be a name, but one with specks or misread
+// shapes in it ("Kera/a", "co11rt") is a misread the scanner made the same
+// way more than once.
 func (f *ocrFixer) misread(core string) bool {
 	if len(core) < 2 || len(core) > ocrLMMaxLen {
 		return false
@@ -661,11 +754,32 @@ func (f *ocrFixer) misread(core string) bool {
 		}
 		lower[i] = c
 	}
-	if f.freq[string(lower)] > 1 {
+	// A repeated word starting or ending with a digit is no misread either:
+	// "4a" and "PW1" number things; "co11rt" is a misread.
+	if f.freq[string(lower)] > 1 && (ocrAllLetters(core) || ocrDigit(core[0]) || ocrDigit(core[len(core)-1]) || ocrSlashWords(core)) {
 		return false
 	}
 	_, n := ocrLex().find(string(lower))
 	return n == 0 && respellable(core)
+}
+
+// ocrSlashWords reports whether a core is words joined by slashes ("and/or",
+// "Government/UT"), each a common lexicon word or an acronym, which documents
+// repeat on purpose.
+func ocrSlashWords(core string) bool {
+	if !strings.Contains(core, "/") {
+		return false
+	}
+	for p := range strings.SplitSeq(core, "/") {
+		if len(p) >= 2 && ocrAllLetters(p) && strings.ToUpper(p) == p {
+			continue
+		}
+		// Short pieces are often misread letters ("Sa/em").
+		if _, n := ocrLex().find(strings.ToLower(p)); n < 50 || len(p) < 3 && n < 1000 {
+			return false
+		}
+	}
+	return true
 }
 
 // respellCore returns the word that a misread core is a misread of, in the
@@ -816,4 +930,93 @@ func ocrBigramProb(pair int, na, pb float64) float64 {
 		return math.Log((float64(pair) + ocrBigramMu*pb) / (na + ocrBigramMu))
 	}
 	return math.Log(min(pb, ocrBigramMin/2/(na+1)))
+}
+
+// Short words are misread as other words too ("he" for "the", "f" for "of"),
+// which misread does not see. ocr-realwords.txt lists, for each lexicon word
+// of up to ocrRealMaxLen letters, the common words the scanner may have read
+// as it and what that misread costs, as ocrChannel.cost has it; worked out
+// offline, so a word costs one map lookup. respellReal picks one when the
+// neighbouring words make it more likely, cost and all, than the word read.
+//
+//go:embed data/ocr-realwords.txt
+var ocrRealData string
+
+const ocrRealMaxLen = 3
+
+// ocrReal maps each listed word to its "candidate cost candidate cost ..." line.
+var ocrReal = sync.OnceValue(func() map[string]string {
+	m := map[string]string{}
+	for line := range strings.Lines(ocrRealData) {
+		w, alts, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
+		m[w] = alts
+	}
+	return m
+})
+
+// ocrRealWord reports whether a word core, in lower case or capitalized, is
+// listed in ocr-realwords.txt.
+func ocrRealWord(core string) bool {
+	if len(core) > ocrRealMaxLen {
+		return false
+	}
+	var buf [ocrRealMaxLen]byte
+	for i := range len(core) {
+		c := core[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+		case i == 0 && c >= 'A' && c <= 'Z':
+			c += 'a' - 'A'
+		default:
+			return false
+		}
+		buf[i] = c
+	}
+	_, ok := ocrReal()[string(buf[:len(core)])]
+	return ok
+}
+
+// ocrAlt is a word that the scanner may have misread as another, with what
+// that misread costs.
+type ocrAlt struct {
+	word       string
+	rec, count int
+	cost       float64
+}
+
+// respellReal returns the word that a listed word core between the words
+// before and after (either may be "") is a misread of, in the core's
+// capitalization, or "" ("of he court" is "of the court"). alts holds the
+// candidates of the words looked up so far.
+func respellReal(alts map[string][]ocrAlt, core, before, after string) string {
+	if before == "" && after == "" {
+		return ""
+	}
+	lower := strings.ToLower(core)
+	lex := ocrLex()
+	cands, ok := alts[lower]
+	if !ok {
+		fields := strings.Fields(ocrReal()[lower])
+		for k := 0; k+1 < len(fields); k += 2 {
+			rec, n := lex.find(fields[k])
+			cost, _ := strconv.ParseFloat(fields[k+1], 64)
+			cands = append(cands, ocrAlt{fields[k], rec, n, cost})
+		}
+		alts[lower] = cands
+	}
+	rec, n := lex.find(lower)
+	context := newOCRContext(lex, before, after)
+	best, bestScore := "", context.logProb(lower, rec, n)
+	for _, c := range cands {
+		if context.bound(c.count)-c.cost <= bestScore {
+			continue
+		}
+		if s := context.logProb(c.word, c.rec, c.count) - c.cost; s > bestScore {
+			best, bestScore = c.word, s
+		}
+	}
+	if best == "" {
+		return ""
+	}
+	return matchCase(core, best)
 }

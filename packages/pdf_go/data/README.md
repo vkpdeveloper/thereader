@@ -80,3 +80,14 @@ characters per side are counted, and each run seen at least twice becomes a
 `true<TAB>read<TAB>cost` line, the cost being -ln P(read | true) in nats with
 one decimal: the run count over how often the reference has the true letters
 (over the reference letter count for an inserted character).
+
+`ocr-realwords.txt` (499 words, 811 pairs, 8,042 bytes) lists the short real
+words the scanner makes of other words. For every lexicon word of at most 3
+letters, it holds the lexicon words seen at least 1,000 times that are one
+edit away (any two-letter word for a one-letter word), whose misread as the
+word costs under 10 nats as `ocrChannel.cost` works it out from
+`ocr-confusions.txt`, and whose prior odds, ln count(candidate) - cost - ln
+count(word), are at least -6: `word cand cost cand cost ...` lines, costs
+with one decimal, sorted by word. It is derived from the lexicon and
+`ocr-confusions.txt` only, so it inherits the latter's use of the development
+half.

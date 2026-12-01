@@ -484,6 +484,9 @@ func (f *ocrFixer) fixWord(w, prev, next string) string {
 			return "SCC"
 		}
 	}
+	if c, s, ok := mendShapes(core, suf); ok {
+		return pre + c + s
+	}
 	if !ocrCandidate(core) {
 		return pre + core + suf
 	}
