@@ -254,6 +254,7 @@ func fixOCRLayer(pages []*pageContent) {
 		}
 	}
 	f.respellWords(fields, live, neighbors, fixedField)
+	f.splitWords(fields, live, neighbors, fixedField)
 	for _, sf := range spans {
 		if !ocrSameText(fields[sf.lo:sf.hi], sf.s.text) {
 			sf.s.text = strings.Join(fields[sf.lo:sf.hi], " ")
