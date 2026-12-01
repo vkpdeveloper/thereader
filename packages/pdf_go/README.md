@@ -142,10 +142,12 @@ margin cleanup, `ocrlayer.go` tidies it, touching only invisible text on pages
 with an image covering most of the page. Visible text and digital PDFs are
 never changed.
 
-- **Specks:** stray marks read as text are dropped: a lone "c", single letters
-  in the side margins (margin letters A-H stay), oversized "l"/"I"/"1", and
-  punctuation of abnormal size or made only of dots and tildes. Removing them
-  also stops them from scrambling the reading order.
+- **Specks:** stray marks read as text are dropped: a lone "c", oversized
+  "l"/"I"/"1", and punctuation of abnormal size, made only of dots and tildes,
+  or alone on its own line. A side margin without side notes keeps only its
+  line letters A-H ("·F" becomes "F"); anything else of one or two letters or
+  digits there is dirt or the page edge. Removing specks also stops them from
+  scrambling the reading order.
 - **Words:** a rare word (8 or fewer uses) is corrected from evidence in the
   same document. It becomes a word at least 3 times as frequent (and used 3 or
   more times) that one known OCR confusion ("rn"/"m", "b"/"h", "li"/"h",
@@ -154,23 +156,40 @@ never changed.
   ("tl1e", "cou11"). A word used at most twice that the document cannot vouch
   for becomes the far more common listed word one confusion away
   ("evidcnce"). Punctuation and capitalization are kept.
-- **Garbled words:** a rare, unlisted word that also spells oddly (it holds a
-  letter trigram the reports never use, or a digit inside letters: "govlrnment",
-  "c1vit") becomes the most common listed word within two edits (one edit for
-  4-letter words), or the listed word two OCR confusions away
-  ("irnprisonn1ent"), unless a runner-up is nearly as common. A word used more
-  than once in the document, or one that spells normally (a name, an
-  inflection the list lacks), is left alone.
+- **Misspelled words** (`ocrspell.go`): a word the document uses at most once
+  and that is not a word ("ho11se", "accordtngly") is compared with the words
+  a few edits away in a lexicon of 832 born-digital Supreme Court reports.
+  Each candidate scores how often the corpus has it next to the neighbouring
+  words, minus the cost of its misread, learned from scanned reports ("rn"
+  read for "m" is cheap, "q" for "w" is not). It replaces the word only if it
+  beats the word itself, scored by how word-like its letters are, so names and
+  real words missing from the lexicon stay.
+- **Wrong short words:** a short real word read for another ("of he court",
+  "bad" for "had", "m" for "in") is respelled when both neighbouring words
+  make the other word more likely, after paying for the misread. A speck
+  inside a word is read as the letter it hides ("v.as", "Kera/a", "Monda!")
+  when that gives a more common word.
 - **Word lists:** `data/ocr-words.txt` (8,360 words, 69 KB, most frequent
   first) holds the common words of these law reports. Only unlisted words get
   the one-letter, two-confusion and word-list corrections.
   `data/ocr-confusable-words.txt` (521 words, 2.5 KB) lists real words one
   confusion away from another real word ("bill" and "hill"); the confusion
-  rule never rewrites them. `data/ocr-trigrams.txt` (4,408 trigrams, 17 KB)
-  tells an oddly spelled word from a rare real one.
-- **Split and joined words:** glued words split ("ofthe", "of2016", "ands." to
-  "and s."), and two pieces join when the document knows the whole word much
-  better ("govern ment").
+  rule never rewrites them. The spelling model's files are described in
+  [data/README.md](data/README.md).
+- **Numbers** (`ocrnum.go`): digits read as letters and letters read as
+  digits are repaired from their surroundings: section numbers with letter
+  suffixes ("80J", "113A"), witness and exhibit labels ("PWl" to "PW1",
+  "Ex.Pl" to "Ex.P1"), "No." and its number, citation volumes and years
+  split in pieces ("[20" "16]"), "011" for "on", and footnote marks. The
+  layer sets each word in a standard font stretched to its width, so the gap
+  between two words, measured with the real Times and Helvetica widths, tells
+  whether the print has a space there ("15" "(1)" is "15(1)").
+- **Split and joined words** (`ocrsplit.go`): glued words split ("ofthe",
+  "clearthatthe", "MMDRAct", "involved.in") into corpus words when that
+  reading is much more likely than one unknown word, and dates and citations
+  get the spaces the reports print ("JULY13,2016", "11S.C.R.509"). Two pieces
+  join when the document or the corpus knows the whole word ("govern ment",
+  "ST ATE").
 - **Small rules:** "\Vas" becomes "Was"; "(I)", "I SCR", "No. I",
   "April I, 1958" and the volume in "[1978] I S.C.C." get the digit 1; "sec"
   between numbers is "SCC" (neighbors are the words beside a word on its line,
@@ -183,15 +202,27 @@ never changed.
   "0", "I", "o") are dropped; a digit cut off as a stroke ("I 951") or a year
   split after its century ("20 16") is joined; words whose boxes touch after
   punctuation ("125/-" and "per") keep their space.
+- **Page images** (`Options.ReadPixels`, CLI `-read-pixels`, off by default):
+  each scan's JBIG2 image is decoded (`jbig2.go` reads the generic regions
+  page scans use) and doubtful words are reread from it. A scanned book
+  prints the same words many times in the same type, so the images of words
+  the layer reads reliably are templates for the doubtful ones. Word spaces
+  the image shows are put back. It decodes every scanned page, so it is about
+  ten times slower.
 
 On 2,999 scanned law-report pages (1,000 PDFs, 1950-2016) scored against a
-page-by-page reference transcription, extraction scores WER 3.27, WER with
-case and punctuation 5.27 and word F1 97.25 (pdftotext: 5.54, 9.52, 96.14;
-Tesseract re-reading the images: 2.82, 5.70, 98.25). Rules, thresholds and the
-data files were built on half of the PDFs; on the other half WER is 3.21. Most
-remaining errors are misread names, numbers and fragments that the text layer
-alone cannot recover. Scanned pages are cheap to parse, so the pass is a
-large share of their extraction time: about a quarter on these files.
+page-by-page reference transcription, extraction scores WER 2.30, WER with
+case and punctuation 4.22 and word F1 98.09 (pdftotext: 5.54, 9.52, 96.14;
+Tesseract re-reading the images: 2.82, 5.70, 98.25); with `ReadPixels`, 2.22,
+4.16 and 98.16. Rules, thresholds and the data learned from scans were built
+on half of the PDFs (WER 2.32); on the other half WER is 2.27, and on 750
+pages of 250 further PDFs that played no part in building it, 2.36
+(Tesseract 2.76). Tesseract is still ahead on the 1995 and 2016 volumes,
+where most remaining errors are letters the layer misread ("h" and "b", "f"
+and "r") and words it lost. The repair is about 40% of a scanned page's
+extraction time; one process per PDF, the CLI extracts scanned PDFs at about
+85% of pdftotext's speed on x86-64 Linux and with less CPU than pdftotext on
+Apple silicon.
 
 ## Coverage boundaries
 
@@ -212,7 +243,7 @@ large share of their extraction time: about a quarter on these files.
   not mathematical semantics. LaTeX/MathML are not reconstructed.
 - **Reported gaps:** OCR, encrypted PDFs, missing/unusual font maps, vertical
   writing, nested/irregular tables, non-Identity CID encodings, JPEG 2000,
-  JBIG2 images and CCITT uncompressed extension mode, uncommon inline-image filters, some masks/color spaces,
+  JBIG2 images (decoded only to reread scans with `ReadPixels`) and CCITT uncompressed extension mode, uncommon inline-image filters, some masks/color spaces,
   clipping and shading, optional layers, form values, non-link annotations
   and embedded attachments. Named/internal destinations are not all resolved.
   CFF ExpertEncoding, CFF2/OpenType containers, point-matched TrueType composites,
