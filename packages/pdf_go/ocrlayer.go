@@ -88,7 +88,7 @@ var ocrWordRank = sync.OnceValue(func() map[string]int {
 // bench line as "JJ.J". None of the misread forms is a word.
 var ocrAbbreviations = map[string]string{
 	"uls": "u/s", "Uls": "U/s", "rlw": "r/w", "Mis": "M/s", "MIS": "M/S",
-	"Addi": "Addl", "JJ.J": "JJ.]", "J.J": "J.]",
+	"Addi": "Addl", "JJ.J": "JJ.]", "JJ.j": "JJ.]", "J.J": "J.]",
 }
 
 // The "I" of "A.I.R." and "I.P.C." is read as l, T, J, 1 or L, and "IPC" often
@@ -454,13 +454,21 @@ func (f *ocrFixer) fixWord(w, prev, next string) string {
 		pre = pre[:len(pre)-1]
 		core = map[byte]string{'V': "W", 'v': "w"}[core[0]] + core[1:]
 	}
-	if d := ocrNumeral(pre, core, suf, prev); d != "" {
+	if d := ocrNumeral(pre, core, suf, prev, next); d != "" {
 		return pre + d + suf
+	}
+	// "[2016] II S.C.R." is volume 11: reports number their volumes in digits.
+	if len(core) == 2 && strings.Trim(core, "Iil") == "" && pre == "" && suf == "" && ocrReporters[ocrNorm(next)] {
+		return "11"
 	}
 	if core == "I" || core == "l" || core == "i" {
 		_, before, _ := splitOCRWord(prev)
 		_, after, _ := splitOCRWord(next)
 		switch {
+		// The first page of a volume: "(2016) 3 S.C.R. 1". A sentence goes on
+		// after the page, never right after the reporter.
+		case pre == "" && ocrReporters[ocrNorm(prev)]:
+			return "1" + suf
 		// Sub-section numbers: "(I)" and "(l)" are "(1)".
 		case core != "i" && strings.HasSuffix(pre, "(") && strings.HasPrefix(suf, ")"):
 			return pre + "1" + suf
@@ -476,9 +484,13 @@ func (f *ocrFixer) fixWord(w, prev, next string) string {
 			return "1" + suf
 		}
 	}
-	// "(1988) 3 sec 410" cites the SCC reports; "Sec." with its dot is a section.
+	// "(1988) 3 sec 410" cites the SCC reports; "Sec." with its dot is a
+	// section, and its number follows it. A volume before it is enough.
 	if strings.EqualFold(core, "sec") && pre == "" && suf == "" {
-		_, before, _ := splitOCRWord(prev)
+		_, before, bSuf := splitOCRWord(prev)
+		if before != "" && len(before) <= 2 && ocrDigits(before) && bSuf == "" {
+			return "SCC"
+		}
 		_, after, _ := splitOCRWord(next)
 		if before != "" && ocrDigits(before) && after != "" && ocrDigits(after) {
 			return "SCC"

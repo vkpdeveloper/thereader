@@ -22,6 +22,17 @@ func TestOCRNumberWord(t *testing.T) {
 		"15(i)":      "15(i)",
 		"207A":       "207A",
 		"w1ll":       "w1ll",
+		"PWl":        "PW1",
+		"P.W.l,":     "P.W.1,",
+		"PWIO":       "PW10",
+		"No.l":       "No.1",
+		"Ex.Pl":      "Ex.P1",
+		"No.II":      "No.II", // a Roman two
+		"Ex.I":       "Ex.I",  // a lettered exhibit
+		"PWO":        "PWO",
+		"011":        "on",
+		"0.":         "O.",
+		"(0.":        "(O.",
 	} {
 		if got := ocrNumberWord(in); got != want {
 			t.Errorf("ocrNumberWord(%q) = %q, want %q", in, got, want)
@@ -55,6 +66,57 @@ func TestJoinOCRNumbers(t *testing.T) {
 	joinOCRNumbers(pc)
 	if got, want := ocrTexts(pc), "15(1)|within|s.302|18.7.2009|1950|(Act|5|6"; got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+// A label takes its number at a narrower gap than digits do, a lone one
+// after it at a slightly wider one; a year's pieces join across a narrow
+// word space, and a bracketed year's across a full one.
+func TestJoinOCRLabelsAndYears(t *testing.T) {
+	pc := ocrInkPage(
+		"PW ", 10.0, "1 ", 25.5, // "PW" ends at 25
+		"No. ", 40.0, "I ", 56.0, // "No." ends at 54.72
+		"No. ", 70.0, "7 ", 87.0, // a word space apart
+		"20 ", 100.0, "l ", 112.0, "l, ", 116.5,
+		"[20 ", 140.0, "16] ", 150.0, // "[20" ends at 143.33
+		"1 ", 170.0, "OA ", 174.5, // overlapping pieces of 10A
+		"1950 ", 200.0, "I ", 223.0, // the word I after a number
+	)
+	joinOCRNumbers(pc)
+	if got, want := ocrTexts(pc), "PW1|No.1|No.|7|2011,|[2016]|10A|1950|I"; got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestOCRNumeralContext(t *testing.T) {
+	for _, c := range []struct{ core, prev, next, want string }{
+		{"110", "be", "order", "no"},
+		{"110", "Rule", "of", ""},
+		{"DJ", "349", "", "D]"},
+		{"A-DJ", "421", "", "A-D]"},
+		{"DJ", "A-B,", "", "D]"},
+		{"ACJ", "2004", "1424", ""}, // the Accident Claims Journal
+		{"80J", "section", "", ""},  // a section letter
+		{"l3", "section", "", "13"},
+		{"PW1", "of", "", "PW1"},
+	} {
+		if got := ocrNumeral("", c.core, "", c.prev, c.next); got != c.want {
+			t.Errorf("ocrNumeral(%q) after %q = %q, want %q", c.core, c.prev, got, c.want)
+		}
+	}
+}
+
+func TestOCRCitationNumbers(t *testing.T) {
+	f := &ocrFixer{freq: map[string]int{}, best: map[string]string{}}
+	for _, c := range []struct{ w, prev, next, want string }{
+		{"II", "[2016]", "S.C.R.", "11"},
+		{"I", "S.C.R.", "", "1"},
+		{"sec", "3", "", "SCC"},
+		{"Sec.", "3", "", "Sec."},
+	} {
+		if got := f.fixWord(c.w, c.prev, c.next); got != c.want {
+			t.Errorf("fixWord(%q) between %q and %q = %q, want %q", c.w, c.prev, c.next, got, c.want)
+		}
 	}
 }
 

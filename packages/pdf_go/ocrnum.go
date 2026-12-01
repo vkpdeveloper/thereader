@@ -66,9 +66,18 @@ func ocrInkEnd(s *span) (float64, bool) {
 // ink gap tells. "uls" is how the OCR reads "u/s".
 var ocrProvisions = map[string]bool{"s": true, "ss": true, "u/s": true, "uls": true, "u/ss": true, "ulss": true, "r": true, "no": true}
 
+// Capitalised labels that a number may follow without a space ("No.1",
+// "PW2", "Exh.P1"). Older reports set them with a thin space that is
+// barely narrower than a word space, so they join only across a smaller
+// gap (ocrLabelGap). Witness labels need no dot.
+var ocrLabels = map[string]bool{
+	"No.": true, "NO.": true, "Nos.": true, "NOS.": true, "nos.": true, "S.": true, "SS.": true, "R.": true, "U/s.": true,
+	"Ex.": true, "Exh.": true, "PW": true, "PW.": true, "P.W.": true, "DW": true, "DW.": true, "D.W.": true, "CW": true, "CW.": true, "C.W.": true,
+}
+
 // ocrJoinHead reports whether an invisible word may run on into the next one
 // without a space: it ends in a number, a bracket or slash, or a dot after a
-// number or a provision.
+// number or a provision, or it is a label.
 func ocrJoinHead(a string) bool {
 	a = strings.TrimRight(a, " ")
 	if a == "" {
@@ -79,9 +88,33 @@ func ocrJoinHead(a string) bool {
 		return true
 	case x == '.':
 		head := a[:len(a)-1]
-		return head != "" && ocrDigit(head[len(head)-1]) || ocrProvisions[head]
+		return head != "" && ocrDigit(head[len(head)-1]) || ocrProvisions[head] || ocrLabels[a]
+	case x == 'W': // PW, DW, CW
+		return ocrLabels[a]
 	}
 	return false
+}
+
+// ocrLabelHead reports whether an invisible word is a label or a provision
+// with its dot, which only a number may follow without a space.
+func ocrLabelHead(a string) bool {
+	a = strings.TrimRight(a, " ")
+	head, dot := strings.CutSuffix(a, ".")
+	return ocrLabels[a] || dot && ocrProvisions[head]
+}
+
+// ocrStrokeOne reports whether an invisible word is a lone one, possibly
+// read as I or l, with only closing punctuation after it ("I", "l,", "1)").
+func ocrStrokeOne(b string) bool {
+	b = strings.TrimRight(b, " ")
+	return b != "" && strings.IndexByte("1Il", b[0]) >= 0 && strings.Trim(b[1:], ".,;:)") == ""
+}
+
+// ocrNought reports whether an invisible word is a capital O, possibly
+// with a section letter after it: "O", "OA,".
+func ocrNought(b string) bool {
+	core := strings.TrimRight(b, " .,;:)")
+	return core != "" && core[0] == 'O' && (len(core) == 1 || len(core) == 2 && core[1] >= 'A' && core[1] <= 'H')
 }
 
 // ocrJoinable reports whether invisible words a and b, with no space between
@@ -95,7 +128,12 @@ func ocrJoinable(a, b string) bool {
 	}
 	x, y := a[len(a)-1], b[0]
 	switch {
+	case ocrLabelHead(a):
+		return ocrDigit(y) || ocrStrokeOne(b)
 	case ocrDigit(x) && (ocrDigit(y) || y == ')'):
+		return true
+	// A nought read as O, alone or before a section letter ("1" "OA" is 10A).
+	case ocrDigit(x) && ocrNought(b):
 		return true
 	// A sub-section or clause ("(1)", "(3A)", "(iii)"), or the start of one
 	// read in pieces ("(" "1)"), not a remark in brackets ("(Act IX").
@@ -121,8 +159,26 @@ func ocrJoinable(a, b string) bool {
 // ocrJoinGap is the widest white, in ems, between the ink of two invisible
 // words that are one token in print. Word spaces in the reports measure a
 // third of an em or more; inside "15(1)" or "18.7.2009" the OCR still splits
-// where a bracket or dot leaves a little white.
-const ocrJoinGap = .25
+// where a bracket or dot leaves a little white. After a label (ocrLabels)
+// the limit is ocrLabelGap.
+const ocrJoinGap, ocrLabelGap = .25, .2
+
+// ocrJoinMax returns the widest white, in ems, that may separate the ink of
+// joinable words a and b.
+func ocrJoinMax(a, b string) float64 {
+	limit := ocrJoinGap
+	if ocrLabels[strings.TrimRight(a, " ")] {
+		limit = ocrLabelGap
+	}
+	// A one is a narrow glyph in a digit-wide advance: the white before its
+	// ink holds a tenth of an em of its own side bearing. A stroke read as I
+	// gets that slack only after a label: after a number it may be the word I
+	// ("in 1950 I was").
+	if ocrStrokeOne(b) && (b[0] == '1' || ocrLabelHead(a)) {
+		limit += .1
+	}
+	return limit
+}
 
 // ocrJoinWindow is how many spans either side of a word are searched for
 // the word after it on the line: about one line of the reports. The layer
@@ -140,32 +196,46 @@ func joinOCRNumbers(pc *pageContent) {
 			continue
 		}
 		end, ok := ocrInkEnd(a)
-		for ok && strings.HasSuffix(a.text, " ") {
-			// The next invisible word to the right on the line.
-			k := -1
-			for i := max(0, j-ocrJoinWindow); i < min(len(pc.spans), j+ocrJoinWindow+1); i++ {
-				b := &pc.spans[i]
-				if i == j || b.graphics.mode != 3 || drop != nil && drop[i] || b.box.X <= a.box.X || math.Abs(b.baseline-a.baseline) > a.size*.3 {
-					continue
-				}
-				if k < 0 || b.box.X < pc.spans[k].box.X {
-					k = i
-				}
-			}
-			if k < 0 {
-				break
-			}
+		// join appends span k to a, spelt text (strokes read as ones). Its
+		// ink still ends where the glyphs of its own text end.
+		join := func(k int, text string) {
 			b := &pc.spans[k]
-			if gap := b.box.X - end; gap >= a.size*ocrJoinGap || gap < -a.size*.5 || !ocrJoinable(a.text, b.text) {
-				break
-			}
-			a.text = strings.TrimRight(a.text, " ") + b.text
-			a.box.W = b.box.X + b.box.W - a.box.X
 			end, ok = ocrInkEnd(b)
+			a.text = strings.TrimRight(a.text, " ") + text
+			a.box.W = b.box.X + b.box.W - a.box.X
 			if drop == nil {
 				drop = make([]bool, len(pc.spans))
 			}
 			drop[k] = true
+		}
+		for ok && strings.HasSuffix(a.text, " ") {
+			if rest := ocrYearRest(pc, j, end, drop); rest != nil {
+				for _, k := range rest {
+					join(k, strings.Map(func(r rune) rune {
+						if strings.ContainsRune("Iil|", r) {
+							return '1'
+						}
+						return r
+					}, pc.spans[k].text))
+				}
+				continue
+			}
+			k := ocrNextOnLine(pc, j, a.box.X, drop)
+			if k < 0 {
+				break
+			}
+			b := &pc.spans[k]
+			if gap := b.box.X - end; gap < -a.size*.5 || !ocrJoinable(a.text, b.text) || gap >= a.size*ocrJoinMax(a.text, b.text) {
+				break
+			}
+			text := b.text
+			switch {
+			case !ocrDigit(text[0]) && ocrLabelHead(a.text):
+				text = "1" + text[1:] // "No." "I" is No.1
+			case ocrNought(text):
+				text = "0" + text[1:]
+			}
+			join(k, text)
 		}
 	}
 	if drop == nil {
@@ -180,6 +250,78 @@ func joinOCRNumbers(pc *pageContent) {
 	pc.spans = kept
 }
 
+// ocrNextOnLine returns the invisible word nearest to the right of x on the
+// line of span j, or -1.
+func ocrNextOnLine(pc *pageContent, j int, x float64, drop []bool) int {
+	a := &pc.spans[j]
+	k := -1
+	for i := max(0, j-ocrJoinWindow); i < min(len(pc.spans), j+ocrJoinWindow+1); i++ {
+		b := &pc.spans[i]
+		if i == j || b.graphics.mode != 3 || drop != nil && drop[i] || b.box.X <= x || math.Abs(b.baseline-a.baseline) > a.size*.3 {
+			continue
+		}
+		if k < 0 || b.box.X < pc.spans[k].box.X {
+			k = i
+		}
+	}
+	return k
+}
+
+// ocrYearRest returns the words that complete a year cut into pieces after
+// span j, which ends in its century or first three digits: "20" "l" "l" or
+// "[201" "6]". The rest may be read as strokes for ones, and only a year's
+// four digits tell that the pieces belong together, so the gaps may be as
+// wide as a narrow word space. end is where the ink of span j ends.
+func ocrYearRest(pc *pageContent, j int, end float64, drop []bool) []int {
+	a := &pc.spans[j]
+	t := strings.TrimRight(a.text, " ")
+	n := 0
+	for n < len(t) && ocrDigit(t[len(t)-1-n]) {
+		n++
+	}
+	if n < 2 || n > 3 || !strings.HasPrefix(t[len(t)-n:], "19") && !strings.HasPrefix(t[len(t)-n:], "20") {
+		return nil
+	}
+	// A bracket around the pieces ("[20" "16]") proves them one year across
+	// any gap up to a word space.
+	open := len(t) > n && (t[len(t)-n-1] == '[' || t[len(t)-n-1] == '(')
+	var rest []int
+	x := a.box.X
+	for n < 4 {
+		k := ocrNextOnLine(pc, j, x, drop)
+		if k < 0 {
+			return nil
+		}
+		b := &pc.spans[k]
+		bt := strings.TrimRight(b.text, " ")
+		m := 0
+		for m < len(bt) && (ocrDigit(bt[m]) || strings.IndexByte("Iil|", bt[m]) >= 0) {
+			m++
+		}
+		// Only the last piece may carry punctuation: "6].", "l,".
+		if m == 0 || n+m > 4 || n+m < 4 && m < len(bt) || strings.Trim(bt[m:], ".,;:])") != "" {
+			return nil
+		}
+		limit := .4
+		if open && n+m == 4 && m < len(bt) && (bt[m] == ']' || bt[m] == ')') {
+			limit = 1
+		}
+		if gap := b.box.X - end; gap < -a.size*.5 || gap >= a.size*limit {
+			return nil
+		}
+		rest = append(rest, k)
+		n += m
+		x = b.box.X
+		var ok bool
+		if end, ok = ocrInkEnd(b); !ok {
+			return nil
+		}
+	}
+	// Pieces that are all digits are the joins' business ("19" "95" is
+	// already one when close); this is for strokes and wider gaps.
+	return rest
+}
+
 // fixOCRNumbers repairs the numbers of a scanned page's invisible layer:
 // pieces of one token are joined, then misreads that only show next to
 // digits are undone.
@@ -187,7 +329,7 @@ func fixOCRNumbers(pc *pageContent) {
 	joinOCRNumbers(pc)
 	for j := range pc.spans {
 		s := &pc.spans[j]
-		if s.graphics.mode != 3 || !strings.ContainsAny(s.text, "0123456789(") {
+		if s.graphics.mode != 3 || !strings.ContainsAny(s.text, "0123456789(") && ocrLabelLen(s.text) == 0 {
 			continue
 		}
 		// Split only the rare span that changes.
@@ -210,6 +352,16 @@ func fixOCRNumbers(pc *pageContent) {
 // ocrNumberWord repairs one word that holds a number.
 func ocrNumberWord(w string) string {
 	w = ocrBracketYear(w)
+	w = ocrLabelNumber(w)
+	// "on" read as "011": no number is written with a nought and two ones.
+	if num, rest := w[:min(len(w), 3)], w[min(len(w), 3):]; num == "011" && strings.Trim(rest, ".,;:") == "" {
+		return "on" + rest
+	}
+	// A lone nought with a dot is the initial O ("O. Chinnappa Reddy") or
+	// Order ("O. 47 r. 1"); a number never ends a sentence as "0.".
+	if strings.TrimPrefix(w, "(") == "0." {
+		return w[:len(w)-2] + "O."
+	}
 	// "u/s.302" read as "uls.302": nothing else is spelt "uls".
 	for _, uls := range []string{"uls.", "Uls.", "ulss.", "Ulss."} {
 		if i := strings.Index(w, uls); i >= 0 && (i == 0 || !ocrAlnum(w[i-1])) && i+len(uls) < len(w) && ocrDigit(w[i+len(uls)]) {
@@ -258,6 +410,78 @@ func ocrNumberWord(w string) string {
 		return string(b)
 	}
 	return w
+}
+
+// ocrLabelLen returns the length of the label that word w starts with, or 0:
+// a witness ("PW", "P.W.", "DW-"), "No." or "Nos.", or an exhibit ("Ex.P",
+// "Exh.D-"). A number follows such a label. Exhibits without the party's
+// letter may be lettered ("Ex. I"), so they only count before a digit.
+func ocrLabelLen(w string) int {
+	if w == "" || strings.IndexByte("PDCNnE", w[0]) < 0 {
+		return 0 // most words: no label starts so
+	}
+	i := 0
+	switch {
+	case len(w) > 2 && strings.IndexByte("PDC", w[0]) >= 0 && w[1] == 'W':
+		i = 2
+	case len(w) > 3 && strings.IndexByte("PDC", w[0]) >= 0 && w[1] == '.' && w[2] == 'W':
+		i = 3
+	case strings.HasPrefix(w, "No.") || strings.HasPrefix(w, "NO.") || strings.HasPrefix(w, "no."):
+		i = 3
+	case strings.HasPrefix(w, "Nos.") || strings.HasPrefix(w, "NOS.") || strings.HasPrefix(w, "nos."):
+		i = 4
+	default:
+		for _, ex := range [...]string{"Ex.", "Exh.", "Exs.", "Ext.", "EX.", "EXH."} {
+			if strings.HasPrefix(w, ex) {
+				i = len(ex)
+				if i < len(w) && strings.IndexByte("PDC", w[i]) >= 0 {
+					i++
+				} else if i == len(w) || !ocrDigit(w[i]) {
+					return 0
+				}
+				break
+			}
+		}
+		if i == 0 {
+			return 0
+		}
+	}
+	if i < len(w) && (w[i] == '.' || w[i] == '-') {
+		i++
+	}
+	return i
+}
+
+// ocrLabelNumber repairs the number after a label (ocrLabelLen) read with
+// letters for digits: "PWl" and "P.W.l" are PW1, "Ex.Pl" is Ex.P1, "No.l"
+// is No.1 and "PWIO" is PW10. Without a digit the number must be a one,
+// maybe followed by noughts, so that "No.II" stays a Roman two.
+func ocrLabelNumber(w string) string {
+	n := ocrLabelLen(w)
+	if n == 0 {
+		return w
+	}
+	end := len(w)
+	for end > n && strings.IndexByte(".,;:)", w[end-1]) >= 0 {
+		end--
+	}
+	num := w[n:end]
+	if num == "" || num[0] == 'O' || ocrDigits(num) || strings.Trim(num, "0123456789IlO|") != "" {
+		return w
+	}
+	if !strings.ContainsAny(num, "0123456789") && strings.TrimRight(num[1:], "O") != "" {
+		return w
+	}
+	b := []byte(w)
+	for i := n; i < end; i++ {
+		switch b[i] {
+		case 'I', 'l', '|':
+			b[i] = '1'
+		case 'O':
+			b[i] = '0'
+		}
+	}
+	return string(b)
 }
 
 // ocrBracketYear repairs the brackets around a year ("[1950J", "(1950]",
@@ -337,21 +561,60 @@ var ocrNumbered = map[string]bool{
 }
 
 // Letters the OCR reads in place of digits, and the digits they stand for.
-const ocrDigitShapes, ocrShapeDigits = "IlJOS", "11105"
+// The lower-case ones only count next to a real digit ("s8" is 58).
+const ocrDigitShapes, ocrShapeDigits = "IlJOSos", "1110505"
 
-// ocrNumeral returns the number that a word read as letters stands for
-// ("SB" is 5B, "lOA" is 10A, "JO" is 10), or "". Only a word made wholly of
-// such letters is read as a number, and only where a number belongs: after
-// a word like "section", or "1." opening a judgment after the judge's name.
-func ocrNumeral(pre, core, suf, prev string) string {
+// ocrNumeral returns the number that a word read with letters for digits
+// stands for ("SB" is 5B, "lOA" is 10A, "JO" is 10, "13IA" is 131A), or "".
+// Only a word made wholly of digits and such letters is read as a number,
+// and only where a number belongs: after a word like "section", or "1."
+// opening a judgment after the judge's name. next is the word after it.
+// Two misreads that only the neighbours give away are repaired here too
+// ("110" for "no", J for a margin reference's closing bracket), and a
+// label's number is returned as it is, so that no spelling rule turns PW1
+// into a word.
+func ocrNumeral(pre, core, suf, prev, next string) string {
+	if n := ocrLabelLen(core); n > 0 && n < len(core) && ocrDigits(core[n:]) {
+		return core
+	}
+	// "no" read as "110" between two words: a number there would follow a
+	// word like "section" ("Rule 110 of").
+	if core == "110" && pre == "" {
+		_, pCore, pSuf := splitOCRWord(prev)
+		nPre, nCore, _ := splitOCRWord(next)
+		if pSuf == "" && ocrLower(pCore) && !ocrNumbered[pCore] && nPre == "" && ocrLower(nCore) {
+			return "no"
+		}
+	}
+	// The closing bracket of a reference to the margin letters of a page
+	// read as J, l or 1: "[349 DJ" is [349 D], "[421 A-DJ" is [421 A-D],
+	// "[518 E-F, 519 A-B, DJ" is [... D].
+	if n := len(core); n >= 2 && strings.IndexByte("Jjl1I", core[n-1]) >= 0 && ocrMarginLetters(core[:n-1]) {
+		pPre, pCore, pSuf := splitOCRWord(prev)
+		if pPre == "" && (pSuf == "" && len(pCore) >= 2 && len(pCore) <= 4 && ocrDigits(pCore) || pSuf == "," && ocrMarginLetters(pCore)) {
+			return core[:n-1] + "]"
+		}
+	}
 	n := len(core)
 	if n >= 2 && core[n-1] >= 'A' && core[n-1] <= 'H' {
 		n-- // a section letter: 5B
 	}
+	digit := false
 	for i := range n {
-		if strings.IndexByte(ocrDigitShapes, core[i]) < 0 {
+		switch {
+		case ocrDigit(core[i]):
+			digit = true
+		case strings.IndexByte(ocrDigitShapes, core[i]) < 0:
 			return ""
 		}
+	}
+	if !digit && strings.ContainsAny(core, "os") || digit && !strings.ContainsAny(core[:n], ocrDigitShapes) {
+		return ""
+	}
+	// A capital I or J closing a number is a section letter too: section 80J
+	// of the Income Tax Act.
+	if digit && n == len(core) && strings.IndexByte("IJ", core[n-1]) >= 0 {
+		return ""
 	}
 	pPre, pCore, pSuf := splitOCRWord(prev)
 	if core == "I" && strings.HasPrefix(suf, ".") && (pCore == "J" || strings.EqualFold(pCore, "judgment") || strings.EqualFold(pCore, "order")) {
@@ -369,7 +632,33 @@ func ocrNumeral(pre, core, suf, prev string) string {
 	}
 	b := []byte(core)
 	for i := range n {
-		b[i] = ocrShapeDigits[strings.IndexByte(ocrDigitShapes, core[i])]
+		if k := strings.IndexByte(ocrDigitShapes, core[i]); k >= 0 {
+			b[i] = ocrShapeDigits[k]
+		}
 	}
 	return string(b)
+}
+
+// ocrLower reports whether w is a word of lower-case letters.
+func ocrLower(w string) bool {
+	for i := 0; i < len(w); i++ {
+		if w[i] < 'a' || w[i] > 'z' {
+			return false
+		}
+	}
+	return w != ""
+}
+
+// ocrMarginLetters reports whether w names margin letters of a page: "D"
+// or "A-D". Two capitals without a hyphen are more often an abbreviation
+// (ACJ, the Accident Claims Journal; CBI).
+func ocrMarginLetters(w string) bool {
+	margin := func(c byte) bool { return c >= 'A' && c <= 'H' }
+	switch len(w) {
+	case 1:
+		return margin(w[0])
+	case 3:
+		return margin(w[0]) && w[1] == '-' && margin(w[2])
+	}
+	return false
 }
